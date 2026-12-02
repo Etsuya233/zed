@@ -1,0 +1,214 @@
+{
+  "jls-tested-cold": {
+    "roots": {
+      "spring": {
+        "navigation_only": true,
+        "first_correct_seconds": 8.144,
+        "first_correct_request_ms": 5920.6,
+        "repeat_correct_ms": [
+          44.8,
+          82.5,
+          103.6
+        ],
+        "diagnostic_notifications": 0
+      },
+      "hibernate": {
+        "navigation_only": true,
+        "first_correct_seconds": 9.453,
+        "first_correct_request_ms": 7228.4,
+        "repeat_correct_ms": [
+          20.6,
+          19.8,
+          26.1
+        ],
+        "hierarchy": {
+          "correct": true,
+          "ms": 2078.9
+        },
+        "diagnostic_notifications": 0
+      },
+      "commons": {
+        "navigation_only": true,
+        "first_correct_seconds": 25.674,
+        "first_correct_request_ms": 23449.9,
+        "repeat_correct_ms": [
+          20.9,
+          22.2,
+          23.6
+        ],
+        "implementation": {
+          "correct": true,
+          "ms": 1895.6
+        },
+        "diagnostic_notifications": 0
+      }
+    },
+    "all_roots_ready_seconds": 25.674,
+    "observed_peak_rss_mib": 621.2,
+    "idle_rss_mib": 605.2,
+    "cpu_seconds_by_root": {
+      "spring": 9.408406999999999,
+      "hibernate": 15.320293999999999,
+      "commons": 46.288015
+    },
+    "cumulative_cpu_seconds": 71.017
+  },
+  "jls-tested-warm": {
+    "roots": {
+      "spring": {
+        "navigation_only": true,
+        "first_correct_seconds": 3.576,
+        "first_correct_request_ms": 2334.6,
+        "repeat_correct_ms": [
+          72.2,
+          62.6,
+          61.9
+        ],
+        "diagnostic_notifications": 0
+      },
+      "hibernate": {
+        "navigation_only": true,
+        "first_correct_seconds": 4.475,
+        "first_correct_request_ms": 3234.2,
+        "repeat_correct_ms": [
+          29.5,
+          20.3,
+          25.3
+        ],
+        "hierarchy": {
+          "correct": true,
+          "ms": 1262.8
+        },
+        "diagnostic_notifications": 0
+      },
+      "commons": {
+        "navigation_only": true,
+        "first_correct_seconds": 7.168,
+        "first_correct_request_ms": 5926.3,
+        "repeat_correct_ms": [
+          22.9,
+          18.9,
+          16.3
+        ],
+        "implementation": {
+          "correct": true,
+          "ms": 1970.7
+        },
+        "diagnostic_notifications": 0
+      }
+    },
+    "all_roots_ready_seconds": 7.168,
+    "observed_peak_rss_mib": 574.3,
+    "idle_rss_mib": 569.0,
+    "cpu_seconds_by_root": {
+      "spring": 3.9141749999999997,
+      "hibernate": 9.454325,
+      "commons": 19.63938
+    },
+    "cumulative_cpu_seconds": 33.008
+  },
+  "jls-synthetic": {
+    "roots": {
+      "same_name": {
+        "navigation_only": true,
+        "first_correct_seconds": 5.392,
+        "first_correct_request_ms": 4017.2,
+        "repeat_correct_ms": [
+          51.3,
+          66.7,
+          68.2
+        ],
+        "diagnostic_notifications": 0
+      },
+      "overload": {
+        "navigation_only": true,
+        "first_correct_seconds": 5.623,
+        "first_correct_request_ms": 4245.7,
+        "repeat_correct_ms": [
+          65.3,
+          33.9,
+          96.0
+        ],
+        "diagnostic_notifications": 0
+      }
+    },
+    "all_roots_ready_seconds": 5.623,
+    "observed_peak_rss_mib": 257.7,
+    "idle_rss_mib": 250.2,
+    "cpu_seconds_by_root": {
+      "same_name": 2.9944219999999997,
+      "overload": 3.214743
+    },
+    "cumulative_cpu_seconds": 6.209
+  },
+  "jdtls-fixed-cold": {
+    "roots": {
+      "spring": {
+        "error": "textDocument/definition",
+        "diagnostic_notifications": 0
+      },
+      "hibernate": {
+        "error": "textDocument/definition",
+        "diagnostic_notifications": 0
+      },
+      "commons": {
+        "first_correct_seconds": 36.893,
+        "first_correct_request_ms": 26550.7,
+        "repeat_correct_ms": [
+          28.1,
+          19.4,
+          8.7
+        ],
+        "implementation": {
+          "correct": true,
+          "ms": 26377.7
+        },
+        "diagnostic_notifications": 5
+      }
+    },
+    "all_roots_ready_seconds": null,
+    "observed_peak_rss_mib": 1589.1,
+    "idle_rss_mib": null,
+    "cpu_seconds_by_root": {
+      "spring": 21.981008999999997,
+      "hibernate": 22.23996,
+      "commons": 71.254864
+    },
+    "cumulative_cpu_seconds": 115.476
+  },
+  "jdtls-fixed-warm": {
+    "roots": {
+      "spring": {
+        "error": "textDocument/definition",
+        "diagnostic_notifications": 0
+      },
+      "hibernate": {
+        "error": "textDocument/definition",
+        "diagnostic_notifications": 0
+      },
+      "commons": {
+        "first_correct_seconds": 11.046,
+        "first_correct_request_ms": 3142.8,
+        "repeat_correct_ms": [
+          16.4,
+          13.0,
+          15.8
+        ],
+        "implementation": {
+          "correct": true,
+          "ms": 1271.2
+        },
+        "diagnostic_notifications": 5
+      }
+    },
+    "all_roots_ready_seconds": null,
+    "observed_peak_rss_mib": 782.1,
+    "idle_rss_mib": null,
+    "cpu_seconds_by_root": {
+      "spring": 15.646208,
+      "hibernate": 16.354682999999998,
+      "commons": 13.6599
+    },
+    "cumulative_cpu_seconds": 45.661
+  }
+}

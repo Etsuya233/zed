@@ -232,7 +232,14 @@ def exercise(client, case, start, opened, backend):
         deadline = start + 180
         while NOW() < deadline:
             request_start = NOW()
-            response = client.request("textDocument/definition", params, min(30, deadline - NOW()))
+            try:
+                response = client.request("textDocument/definition", params, min(30, deadline - NOW()))
+            except TimeoutError:
+                if backend != "jdtls":
+                    raise
+                client.send(method="$/cancelRequest", params={"id": client.request_id})
+                outcome["definition_timeouts"] = outcome.get("definition_timeouts", 0) + 1
+                continue
             if matches(response, target, declaration, token):
                 outcome["first_correct_seconds"] = round(NOW() - start, 3)
                 outcome["first_correct_request_ms"] = round((NOW() - request_start) * 1000, 1)
