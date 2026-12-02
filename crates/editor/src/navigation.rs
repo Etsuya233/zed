@@ -1,5 +1,12 @@
 use super::*;
 
+pub(super) struct PendingExcerptGapClick {
+    pub(super) bounds: gpui::Bounds<Pixels>,
+    pub(super) anchor: Anchor,
+    pub(super) rhs_anchor: Anchor,
+    pub(super) remaining: (u32, u32),
+}
+
 impl Editor {
     pub fn move_left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
         self.change_selections(Default::default(), window, cx, |s| {
@@ -1575,6 +1582,85 @@ impl Editor {
                 anchor: cursor_anchor,
                 is_deactivate,
             })
+        }
+    }
+
+    pub(super) fn expand_excerpt_gap_step(
+        &mut self,
+        anchor: Anchor,
+        direction: ExpandExcerptDirection,
+        bounds: gpui::Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((rhs_anchor, (above, below))) = self.excerpt_gap_target(anchor, cx) else {
+            return;
+        };
+        let above = if direction == ExpandExcerptDirection::Down {
+            0
+        } else {
+            above
+        };
+        let below = if direction == ExpandExcerptDirection::Up {
+            0
+        } else {
+            below
+        };
+        let step = EditorSettings::get_global(cx).expand_excerpt_lines;
+        self.pending_excerpt_gap_click = Some(PendingExcerptGapClick {
+            bounds,
+            anchor,
+            rhs_anchor,
+            remaining: (above.saturating_sub(step), below.saturating_sub(step)),
+        });
+        self.expand_excerpt_gap(
+            anchor,
+            rhs_anchor,
+            (above.min(step), below.min(step)),
+            window,
+            cx,
+        );
+    }
+
+    fn excerpt_gap_target(&self, anchor: Anchor, cx: &App) -> Option<(Anchor, (u32, u32))> {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        if let Some(rhs_editor) = &self.diff_hunk_action_target {
+            let rhs_editor = rhs_editor.upgrade()?;
+            let rhs_snapshot = rhs_editor.read(cx).buffer.read(cx).snapshot(cx);
+            let rhs_anchor = crate::split::rhs_excerpt_anchor(anchor, &snapshot, &rhs_snapshot)?;
+            Some((rhs_anchor, rhs_snapshot.excerpt_gap_lengths(rhs_anchor)?))
+        } else {
+            Some((anchor, snapshot.excerpt_gap_lengths(anchor)?))
+        }
+    }
+
+    pub(super) fn expand_excerpt_gap(
+        &mut self,
+        anchor: Anchor,
+        rhs_anchor: Anchor,
+        (above, below): (u32, u32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if above == 0 && below == 0 {
+            return;
+        }
+
+        let display = self.display_snapshot(cx);
+        let mut offset = self.scroll_manager.scroll_position(&display, cx);
+        offset.y -= anchor.to_display_point(&display).row().as_f64();
+        self.set_scroll_anchor(ScrollAnchor { anchor, offset }, window, cx);
+
+        if self.delegate_expand_excerpts {
+            cx.emit(EditorEvent::ExpandExcerptGapRequested {
+                rhs_anchor,
+                lines_before: above,
+                lines_after: below,
+            });
+        } else {
+            self.buffer.update(cx, |buffer, cx| {
+                buffer.expand_excerpt_gap(rhs_anchor, above, below, cx);
+            });
         }
     }
 

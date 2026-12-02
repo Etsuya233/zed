@@ -101,12 +101,14 @@ impl EventEmitter<workspace::ToolbarItemEvent> for BufferSearchBar {}
 impl Render for BufferSearchBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_handle = self.focus_handle(cx);
-        let has_splittable_editor = self.splittable_editor.is_some();
-        let split_buttons = self
+        let splittable_editor = self
             .splittable_editor
             .as_ref()
-            .and_then(|weak| weak.upgrade())
-            .map(DiffStyleControls::new);
+            .and_then(|weak| weak.upgrade());
+        let show_fold_button = splittable_editor
+            .as_ref()
+            .is_none_or(|editor| editor.read(cx).shows_default_file_fold_button());
+        let split_buttons = splittable_editor.map(DiffStyleControls::new);
 
         let collapse_expand_button = if self.needs_expand_collapse_option(cx) {
             let query_editor_focus = self.query_editor.focus_handle(cx);
@@ -144,17 +146,21 @@ impl Render for BufferSearchBar {
                 return h_flex()
                     .pl_0p5()
                     .gap_1()
-                    .child(collapse_expand_icon_button(
-                        "multibuffer-collapse-expand-empty",
-                    ))
-                    .when(has_splittable_editor, |this| this.children(split_buttons))
+                    .when(show_fold_button, |this| {
+                        this.child(collapse_expand_icon_button(
+                            "multibuffer-collapse-expand-empty",
+                        ))
+                    })
+                    .children(split_buttons)
                     .into_any_element();
             }
 
             Some(
                 h_flex()
                     .gap_1()
-                    .child(collapse_expand_icon_button("multibuffer-collapse-expand"))
+                    .when(show_fold_button, |this| {
+                        this.child(collapse_expand_icon_button("multibuffer-collapse-expand"))
+                    })
                     .children(split_buttons)
                     .into_any_element(),
             )

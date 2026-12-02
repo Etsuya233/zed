@@ -724,14 +724,29 @@ impl Editor {
     }
 
     pub fn unfold_buffer(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
-        if self.buffer().read(cx).is_singleton() || !self.is_buffer_folded(buffer_id, cx) {
+        self.unfold_buffers([buffer_id], cx);
+    }
+
+    pub fn unfold_buffers(
+        &mut self,
+        buffer_ids: impl IntoIterator<Item = BufferId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.buffer().read(cx).is_singleton() {
+            return;
+        }
+        let ids_to_unfold: Vec<_> = buffer_ids
+            .into_iter()
+            .filter(|id| self.is_buffer_folded(*id, cx))
+            .collect();
+        if ids_to_unfold.is_empty() {
             return;
         }
         self.display_map.update(cx, |display_map, cx| {
-            display_map.unfold_buffers([buffer_id], cx);
+            display_map.unfold_buffers(ids_to_unfold.iter().copied(), cx);
         });
         cx.emit(EditorEvent::BufferFoldToggled {
-            ids: vec![buffer_id],
+            ids: ids_to_unfold,
             folded: false,
         });
         self.inlay_hint_visibility_changed(cx);

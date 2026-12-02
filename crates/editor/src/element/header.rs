@@ -705,8 +705,18 @@ pub(crate) fn render_buffer_header(
         cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque;
     let show_header_background = opaque_window || colors.editor_subheader_background.is_opaque();
 
-    let show_open_file_button =
-        can_open_excerpts && relative_path.is_some() && (is_selected || header_hovered);
+    let can_open_file = can_open_excerpts && relative_path.is_some();
+    let show_open_file_button = is_selected || header_hovered;
+    let path_key = multibuffer_snapshot.path_for_buffer(buffer_id);
+    let header_actions: SmallVec<[AnyElement; 1]> = editor_read
+        .addons
+        .values()
+        .filter_map(|addon| {
+            addon.render_buffer_header_actions(path_key?, for_excerpt, buffer, window, cx)
+        })
+        .collect();
+    // Reserve the hover-only button's width so adjacent actions stay under the pointer.
+    let reserve_open_file_button = !header_actions.is_empty();
 
     let header = div()
         .id(("buffer-header", buffer_id.to_proto()))
@@ -936,9 +946,12 @@ pub(crate) fn render_buffer_header(
                                         removed as usize,
                                     )))
                                 })
-                                .when(show_open_file_button, |this| {
-                                    this.child(
-                                        Button::new("open-file-button", "Open File")
+                                .children(header_actions)
+                                .when(
+                                    can_open_file
+                                        && (show_open_file_button || reserve_open_file_button),
+                                    |this| {
+                                        let button = Button::new("open-file-button", "Open File")
                                             .style(ButtonStyle::OutlinedCustom(
                                                 cx.theme().colors().border.opacity(0.6),
                                             ))
@@ -960,9 +973,16 @@ pub(crate) fn render_buffer_header(
                                                         cx,
                                                     );
                                                 }
-                                            })),
-                                    )
-                                }),
+                                            }));
+                                        this.child(
+                                            div()
+                                                .when(!show_open_file_button, |this| {
+                                                    this.invisible()
+                                                })
+                                                .child(button),
+                                        )
+                                    },
+                                ),
                         )
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(window.listener_for(editor, {

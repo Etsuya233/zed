@@ -45,6 +45,18 @@ use crate::{
 };
 use zed_actions::{OpenSettingsAt, assistant::InlineAssist};
 
+pub(super) fn rhs_excerpt_anchor(
+    anchor: Anchor,
+    lhs_snapshot: &MultiBufferSnapshot,
+    rhs_snapshot: &MultiBufferSnapshot,
+) -> Option<Anchor> {
+    let (anchor, lhs_buffer) = lhs_snapshot.anchor_to_buffer_anchor(anchor)?;
+    let diff = lhs_snapshot.diff_for_buffer_id(anchor.buffer_id)?;
+    let rhs_buffer = rhs_snapshot.buffer_for_id(diff.buffer_id())?;
+    let rhs_point = diff.base_text_point_to_buffer_point(anchor.to_point(&lhs_buffer), &rhs_buffer);
+    rhs_snapshot.anchor_in_excerpt(rhs_buffer.anchor_before(rhs_point))
+}
+
 pub(crate) fn patches_for_lhs_range(
     rhs_snapshot: &MultiBufferSnapshot,
     lhs_snapshot: &MultiBufferSnapshot,
@@ -76,6 +88,9 @@ fn buffer_range_to_base_text_range(
     diff_snapshot: &BufferDiffSnapshot,
     rhs_buffer_snapshot: &text::BufferSnapshot,
 ) -> Range<Point> {
+    if rhs_range.start == Point::zero() && rhs_range.end == rhs_buffer_snapshot.max_point() {
+        return Point::zero()..diff_snapshot.base_text().max_point();
+    }
     let start = diff_snapshot
         .buffer_point_to_base_text_range(Point::new(rhs_range.start.row, 0), rhs_buffer_snapshot)
         .start;
@@ -547,6 +562,7 @@ pub struct SplittableEditor {
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
     last_width: Option<Pixels>,
+    show_default_file_fold_button: bool,
     scrollable_header: Option<(CustomBlockId, u32)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -559,6 +575,14 @@ struct LhsEditor {
 }
 
 impl SplittableEditor {
+    pub fn hide_default_file_fold_button(&mut self) {
+        self.show_default_file_fold_button = false;
+    }
+
+    pub fn shows_default_file_fold_button(&self) -> bool {
+        self.show_default_file_fold_button
+    }
+
     pub fn rhs_editor(&self) -> &Entity<Editor> {
         &self.rhs_editor
     }
@@ -674,6 +698,19 @@ impl SplittableEditor {
         }
     }
 
+    pub fn enable_excerpt_gap_double_click(&mut self, cx: &mut Context<Self>) {
+        self.rhs_editor.update(cx, |editor, cx| {
+            editor.excerpt_gap_double_click = true;
+            cx.notify();
+        });
+        if let Some(lhs) = &self.lhs {
+            lhs.editor.update(cx, |editor, cx| {
+                editor.excerpt_gap_double_click = true;
+                cx.notify();
+            });
+        }
+    }
+
     pub fn new(
         style: DiffViewStyle,
         rhs_multibuffer: Entity<MultiBuffer>,
@@ -709,6 +746,13 @@ impl SplittableEditor {
                             *direction,
                             cx,
                         );
+                    }
+                    EditorEvent::ExpandExcerptGapRequested {
+                        rhs_anchor,
+                        lines_before,
+                        lines_after,
+                    } => {
+                        this.expand_excerpt_gap(*rhs_anchor, *lines_before, *lines_after, cx);
                     }
                     _ => cx.emit(event.clone()),
                 },
@@ -767,6 +811,7 @@ impl SplittableEditor {
             searched_side: None,
             too_narrow_for_split: false,
             last_width: None,
+            show_default_file_fold_button: true,
             scrollable_header: None,
             _subscriptions: subscriptions,
         }
@@ -798,12 +843,14 @@ impl SplittableEditor {
 
         let splittable = cx.weak_entity();
         let enable_mouse_wheel_zoom = self.rhs_editor.read(cx).enable_mouse_wheel_zoom;
+        let excerpt_gap_double_click = self.rhs_editor.read(cx).excerpt_gap_double_click;
         let rhs_editor = self.rhs_editor.downgrade();
         let lhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
             editor.set_number_deleted_lines(true, cx);
             editor.set_delegate_expand_excerpts(true);
+            editor.excerpt_gap_double_click = excerpt_gap_double_click;
             editor.set_diff_hunk_renderer(
                 Some(Arc::new(SplitLhsDiffHunkRenderer {
                     splittable: splittable.clone(),
@@ -840,20 +887,18 @@ impl SplittableEditor {
                         let rhs_anchors = excerpt_anchors
                             .iter()
                             .filter_map(|anchor| {
-                                let (anchor, lhs_buffer) =
-                                    lhs_snapshot.anchor_to_buffer_anchor(*anchor)?;
-                                let diff = lhs_snapshot.diff_for_buffer_id(anchor.buffer_id)?;
-                                let rhs_buffer_id = diff.buffer_id();
-                                let rhs_buffer = rhs_snapshot.buffer_for_id(rhs_buffer_id)?;
-                                let rhs_point = diff.base_text_point_to_buffer_point(
-                                    anchor.to_point(&lhs_buffer),
-                                    &rhs_buffer,
-                                );
-                                rhs_snapshot.anchor_in_excerpt(rhs_buffer.anchor_before(rhs_point))
+                                rhs_excerpt_anchor(*anchor, &lhs_snapshot, &rhs_snapshot)
                             })
                             .collect::<Vec<_>>();
                         this.expand_excerpts(rhs_anchors.into_iter(), *lines, *direction, cx);
                     }
+                }
+                EditorEvent::ExpandExcerptGapRequested {
+                    rhs_anchor,
+                    lines_before,
+                    lines_after,
+                } => {
+                    this.expand_excerpt_gap(*rhs_anchor, *lines_before, *lines_after, cx);
                 }
 
                 EditorEvent::BufferFoldToggled { .. } => {
@@ -1284,38 +1329,62 @@ impl SplittableEditor {
         diff: Entity<BufferDiff>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let has_ranges = ranges.clone().into_iter().next().is_some();
-        if self.lhs.is_none() {
-            return self.rhs_multibuffer.update(cx, |rhs_multibuffer, cx| {
-                let added_a_new_excerpt = rhs_multibuffer.update_excerpts_for_path(
-                    path,
-                    buffer.clone(),
-                    ranges,
-                    context_line_count,
-                    cx,
-                );
-                if has_ranges
-                    && rhs_multibuffer
-                        .diff_for(buffer.read(cx).remote_id())
-                        .is_none_or(|old_diff| old_diff.entity_id() != diff.entity_id())
-                {
-                    rhs_multibuffer.add_diff(diff, cx);
-                }
-                added_a_new_excerpt
-            });
-        }
+        self.modify_excerpts_for_path(path, buffer, diff, cx, |multibuffer, path, buffer, cx| {
+            multibuffer.update_excerpts_for_path(path, buffer, ranges, context_line_count, cx)
+        })
+    }
 
-        let result = self.rhs_multibuffer.update(cx, |rhs_multibuffer, cx| {
-            let added_a_new_excerpt = rhs_multibuffer.update_excerpts_for_path(
-                path.clone(),
-                buffer.clone(),
-                ranges,
-                context_line_count,
-                cx,
-            );
-            if has_ranges
+    pub fn set_excerpts_for_path(
+        &mut self,
+        path: PathKey,
+        buffer: Entity<Buffer>,
+        ranges: impl IntoIterator<Item = Range<Point>>,
+        context_line_count: u32,
+        diff: Entity<BufferDiff>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.modify_excerpts_for_path(path, buffer, diff, cx, |multibuffer, path, buffer, cx| {
+            multibuffer.set_excerpts_for_path(path, buffer, ranges, context_line_count, cx)
+        })
+    }
+
+    pub fn show_full_file_for_path(
+        &mut self,
+        path: PathKey,
+        buffer: Entity<Buffer>,
+        primary_range: Range<Point>,
+        diff: Entity<BufferDiff>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.modify_excerpts_for_path(path, buffer, diff, cx, |multibuffer, path, buffer, cx| {
+            let snapshot = buffer.read(cx).snapshot();
+            let range = ExcerptRange {
+                context: Point::zero()..snapshot.max_point(),
+                primary: primary_range,
+            };
+            multibuffer.set_excerpt_ranges_for_path(path, buffer, &snapshot, vec![range], cx)
+        })
+    }
+
+    fn modify_excerpts_for_path(
+        &self,
+        path: PathKey,
+        buffer: Entity<Buffer>,
+        diff: Entity<BufferDiff>,
+        cx: &mut Context<Self>,
+        modify: impl FnOnce(
+            &mut MultiBuffer,
+            PathKey,
+            Entity<Buffer>,
+            &mut Context<MultiBuffer>,
+        ) -> bool,
+    ) -> bool {
+        let buffer_id = buffer.read(cx).remote_id();
+        let added_a_new_excerpt = self.rhs_multibuffer.update(cx, |rhs_multibuffer, cx| {
+            let added_a_new_excerpt = modify(rhs_multibuffer, path.clone(), buffer, cx);
+            if rhs_multibuffer.buffer(buffer_id).is_some()
                 && rhs_multibuffer
-                    .diff_for(buffer.read(cx).remote_id())
+                    .diff_for(buffer_id)
                     .is_none_or(|old_diff| old_diff.entity_id() != diff.entity_id())
             {
                 rhs_multibuffer.add_diff(diff.clone(), cx);
@@ -1323,8 +1392,10 @@ impl SplittableEditor {
             added_a_new_excerpt
         });
 
-        self.sync_lhs_for_paths(vec![(path, diff)], cx);
-        result
+        if self.lhs.is_some() {
+            self.sync_lhs_for_paths(vec![(path, diff)], cx);
+        }
+        added_a_new_excerpt
     }
 
     fn expand_excerpts(
@@ -1359,6 +1430,26 @@ impl SplittableEditor {
         });
 
         self.sync_lhs_for_paths(paths, cx);
+    }
+
+    fn expand_excerpt_gap(
+        &mut self,
+        rhs_anchor: Anchor,
+        lines_before: u32,
+        lines_after: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self.rhs_multibuffer.update(cx, |buffer, cx| {
+            let snapshot = buffer.snapshot(cx);
+            let (anchor, _) = snapshot.anchor_to_buffer_anchor(rhs_anchor)?;
+            let path = snapshot.path_for_buffer(anchor.buffer_id)?.clone();
+            let diff = buffer.diff_for(anchor.buffer_id)?;
+            buffer.expand_excerpt_gap(rhs_anchor, lines_before, lines_after, cx);
+            Some((path, diff))
+        });
+        if let Some(path) = path {
+            self.sync_lhs_for_paths(vec![path], cx);
+        }
     }
 
     pub fn remove_excerpts_for_path(&mut self, path: PathKey, cx: &mut Context<Self>) {
@@ -2966,6 +3057,386 @@ mod tests {
         let initial_font_size = buffer_font_size(cx);
         zoom_scroll(position, 1., cx);
         assert_eq!(buffer_font_size(cx), initial_font_size);
+    }
+
+    #[gpui::test]
+    async fn test_commit_diff_excerpt_gap(cx: &mut gpui::TestAppContext) {
+        use crate::RowExt as _;
+        use crate::display_map::ToDisplayPoint as _;
+        use gpui::Bounds;
+        use multi_buffer::ExpandExcerptDirection::{Down, Up};
+        use rope::Point;
+        use text::OffsetRangeExt as _;
+
+        for (style, use_left, excerpt_index, direction, progressive, complete) in [
+            (
+                DiffViewStyle::Unified,
+                false,
+                1,
+                Up,
+                vec![(4, 6), (14, 21), (37, 39)],
+                vec![(4, 21), (37, 39)],
+            ),
+            (
+                DiffViewStyle::Split,
+                true,
+                1,
+                Down,
+                vec![(4, 6), (19, 26), (37, 39)],
+                vec![(4, 6), (19, 39)],
+            ),
+            (
+                DiffViewStyle::Split,
+                false,
+                2,
+                Down,
+                vec![(4, 6), (19, 21), (37, 44)],
+                vec![(4, 6), (19, 21), (37, 50)],
+            ),
+            (
+                DiffViewStyle::Split,
+                true,
+                0,
+                Up,
+                vec![(0, 6), (19, 21), (37, 39)],
+                vec![(0, 6), (19, 21), (37, 39)],
+            ),
+        ] {
+            let (editor, cx) = init_test(cx, SoftWrap::None, style).await;
+            let base_text = (0..=50).map(|row| format!("{row:02}")).collect::<Vec<_>>();
+            let mut current_text = base_text.clone();
+            for row in [5, 20, 38] {
+                current_text[row] = format!("changed {row:02}");
+            }
+            let (buffer, diff) =
+                buffer_with_diff(&base_text.join("\n"), &current_text.join("\n"), cx);
+            let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+            diff.update(cx, |diff, cx| {
+                diff.recalculate_diff_sync(&buffer_snapshot, cx);
+            });
+            let ranges = [5, 20, 38].map(|row| Point::new(row, 0)..Point::new(row, 2));
+            editor.update(cx, |editor, cx| {
+                editor.enable_excerpt_gap_double_click(cx);
+                editor.update_excerpts_for_path(
+                    PathKey::sorted(0),
+                    buffer.clone(),
+                    ranges,
+                    1,
+                    diff,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            let clicked_editor = editor.read_with(cx, |editor, _| {
+                if use_left {
+                    editor
+                        .lhs
+                        .as_ref()
+                        .expect("split base editor")
+                        .editor
+                        .clone()
+                } else {
+                    editor.rhs_editor.clone()
+                }
+            });
+
+            let excerpt_rows = |cx: &mut VisualTestContext| {
+                editor.read_with(cx, |editor, cx| {
+                    editor
+                        .rhs_multibuffer
+                        .read(cx)
+                        .snapshot(cx)
+                        .excerpts_for_buffer(buffer_snapshot.remote_id())
+                        .map(|excerpt| {
+                            let range = excerpt.context.to_point(&buffer_snapshot);
+                            (range.start.row, range.end.row)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
+            let anchor = clicked_editor.read_with(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let excerpt = snapshot
+                    .excerpts()
+                    .nth(excerpt_index)
+                    .expect("excerpt to expand");
+                snapshot
+                    .anchor_in_excerpt(excerpt.context.start)
+                    .expect("anchor inside excerpt")
+            });
+            let display_offset = |cx: &mut VisualTestContext| {
+                clicked_editor.update(cx, |editor, cx| {
+                    let display = editor.display_snapshot(cx);
+                    anchor.to_display_point(&display).row().as_f64() - editor.scroll_position(cx).y
+                })
+            };
+            let original_display_offset = display_offset(cx);
+            clicked_editor.update_in(cx, |editor, window, cx| {
+                editor.expand_excerpt_gap_step(anchor, direction, Bounds::default(), window, cx);
+            });
+            assert_eq!(excerpt_rows(cx), progressive);
+            assert_eq!(display_offset(cx), original_display_offset);
+
+            clicked_editor.update_in(cx, |editor, window, cx| {
+                let pending = editor
+                    .pending_excerpt_gap_click
+                    .take()
+                    .expect("second click target");
+                editor.expand_excerpt_gap(
+                    pending.anchor,
+                    pending.rhs_anchor,
+                    pending.remaining,
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(excerpt_rows(cx), complete);
+            assert_eq!(display_offset(cx), original_display_offset);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn test_full_file_header_actions_and_context_reset(cx: &mut gpui::TestAppContext) {
+        use gpui::{InteractiveElement as _, IntoElement as _, ParentElement as _};
+        use rope::Point;
+        use text::OffsetRangeExt as _;
+        use ui::{Button, Clickable as _};
+
+        struct HeaderAction {
+            editor: gpui::WeakEntity<SplittableEditor>,
+            buffer: Entity<Buffer>,
+            diff: Entity<BufferDiff>,
+            range: std::ops::Range<Point>,
+        }
+
+        impl crate::Addon for HeaderAction {
+            fn to_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn render_buffer_header_actions(
+                &self,
+                path: &PathKey,
+                _: &crate::ExcerptBoundaryInfo,
+                _: &language::BufferSnapshot,
+                _: &gpui::Window,
+                cx: &gpui::App,
+            ) -> Option<gpui::AnyElement> {
+                let editor = self.editor.upgrade()?;
+                let buffer_id = self.buffer.read(cx).remote_id();
+                let path = path.clone();
+                let buffer = self.buffer.clone();
+                let diff = self.diff.clone();
+                let range = self.range.clone();
+                Some(
+                    div()
+                        .debug_selector(|| "context-action".into())
+                        .child(Button::new("context-action", "Context").on_click(
+                            move |_, _, cx| {
+                                editor.update(cx, |editor, cx| {
+                                    let snapshot = editor.rhs_multibuffer.read(cx).snapshot(cx);
+                                    if snapshot.has_expanded_excerpts_for_path(
+                                        &path,
+                                        buffer_id,
+                                        [range.clone()],
+                                        0,
+                                    ) {
+                                        editor.set_excerpts_for_path(
+                                            path.clone(),
+                                            buffer.clone(),
+                                            [range.clone()],
+                                            0,
+                                            diff.clone(),
+                                            cx,
+                                        );
+                                    } else {
+                                        editor.show_full_file_for_path(
+                                            path.clone(),
+                                            buffer.clone(),
+                                            range.clone(),
+                                            diff.clone(),
+                                            cx,
+                                        );
+                                    }
+                                });
+                            },
+                        ))
+                        .into_any_element(),
+                )
+            }
+        }
+
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.minimum_split_diff_width = Some(0.);
+                });
+            });
+        });
+        let (buffer, diff) = buffer_with_diff(
+            "first\ncontext before\nold\ncontext after\nlast\n",
+            "first\ncontext before\nnew\ncontext after\nlast\n",
+            cx,
+        );
+        let path = PathKey::sorted(0);
+        let range = Point::new(1, 0)..Point::new(3, 13);
+        editor.update(cx, |editor, cx| {
+            let weak_editor = cx.weak_entity();
+            editor.set_excerpts_for_path(
+                path.clone(),
+                buffer.clone(),
+                [range.clone()],
+                0,
+                diff.clone(),
+                cx,
+            );
+            editor.rhs_editor().update(cx, |editor, _| {
+                editor.register_addon(HeaderAction {
+                    editor: weak_editor,
+                    buffer: buffer.clone(),
+                    diff: diff.clone(),
+                    range: range.clone(),
+                });
+            });
+        });
+        let workspace = editor.read_with(cx, |editor, _| editor.workspace.clone());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.add_item_to_center(Box::new(editor.clone()), window, cx);
+            })
+            .expect("workspace should exist");
+        cx.run_until_parked();
+
+        let assert_contexts = |range: std::ops::Range<Point>, cx: &VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                let lhs = editor
+                    .lhs_editor()
+                    .expect("split diff should have a left editor");
+                for editor in [lhs, editor.rhs_editor()] {
+                    let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+                    let ranges = snapshot
+                        .excerpts()
+                        .map(|excerpt| {
+                            let buffer = snapshot
+                                .buffer_for_id(excerpt.context.start.buffer_id)
+                                .expect("excerpt should have a buffer");
+                            assert!(!editor.read(cx).is_buffer_folded(buffer.remote_id(), cx));
+                            excerpt.context.to_point(buffer)
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(ranges, vec![range.clone()]);
+                }
+            });
+        };
+        assert_contexts(range.clone(), cx);
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.rhs_multibuffer.read(cx).snapshot(cx);
+            let excerpt = snapshot
+                .excerpts()
+                .next()
+                .expect("expected a changed excerpt");
+            let anchor = snapshot
+                .anchor_in_excerpt(excerpt.context.start)
+                .expect("expected the excerpt start to be visible");
+            editor.expand_excerpts(
+                std::iter::once(anchor),
+                1,
+                multi_buffer::ExpandExcerptDirection::Up,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_contexts(Point::zero()..range.end, cx);
+        for expected in [range.clone(), Point::zero()..Point::new(5, 0), range] {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = cx
+                .debug_bounds("context-action")
+                .expect("file header should render its action");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_contexts(expected, cx);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn test_commit_diff_excerpt_gap_double_click_at_original_position(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use rope::Point;
+        use text::ToPoint as _;
+
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Unified).await;
+        let unchanged = (0..16).map(|row| format!("{row:02}\n")).collect::<String>();
+        let (buffer, diff) = buffer_with_diff(
+            &format!("{unchanged}before"),
+            &format!("{unchanged}after"),
+            cx,
+        );
+        editor.update(cx, |editor, cx| {
+            editor.enable_excerpt_gap_double_click(cx);
+            editor.set_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer,
+                [Point::new(15, 0)..Point::new(16, 5)],
+                0,
+                diff,
+                cx,
+            );
+        });
+        let workspace = editor.read_with(cx, |editor, _| editor.workspace.clone());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.add_item_to_center(Box::new(editor.clone()), window, cx);
+            })
+            .expect("workspace should exist");
+        cx.run_until_parked();
+
+        let context_start = |cx: &VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                let snapshot = editor.rhs_multibuffer.read(cx).snapshot(cx);
+                let excerpt = snapshot
+                    .excerpts()
+                    .next()
+                    .expect("commit diff has an excerpt");
+                let buffer = snapshot
+                    .buffer_for_id(excerpt.context.start.buffer_id)
+                    .expect("excerpt buffer");
+                excerpt.context.start.to_point(buffer).row
+            })
+        };
+        let original_position = cx
+            .debug_bounds("ICON-ExpandUp")
+            .expect("upward arrow")
+            .center();
+        assert_eq!(context_start(cx), 15);
+
+        cx.simulate_click(original_position, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(context_start(cx), 10);
+        assert_ne!(
+            cx.debug_bounds("ICON-ExpandUp")
+                .map(|bounds| bounds.center()),
+            Some(original_position),
+        );
+
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: original_position,
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+            modifiers: gpui::Modifiers::none(),
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: original_position,
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+            modifiers: gpui::Modifiers::none(),
+        });
+        cx.run_until_parked();
+        assert_eq!(context_start(cx), 0);
     }
 
     #[gpui::test]

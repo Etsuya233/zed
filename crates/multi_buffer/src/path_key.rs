@@ -12,7 +12,7 @@ use ztracing::instrument;
 use crate::{
     Anchor, BufferState, BufferStateSnapshot, BufferStatus, DiffChangeKind, Event, Excerpt,
     ExcerptOffset, ExcerptRange, ExcerptSummary, ExpandExcerptDirection, MultiBuffer,
-    MultiBufferOffset, PathKeyIndex, build_excerpt_ranges, remove_diff_state,
+    MultiBufferOffset, MultiBufferSnapshot, PathKeyIndex, build_excerpt_ranges, remove_diff_state,
 };
 
 #[derive(PartialEq, Eq, Ord, PartialOrd, Clone, Hash, Debug)]
@@ -230,7 +230,32 @@ impl MultiBuffer {
         direction: ExpandExcerptDirection,
         cx: &mut Context<Self>,
     ) {
-        if line_count == 0 {
+        let (lines_before, lines_after) = match direction {
+            ExpandExcerptDirection::Up => (line_count, 0),
+            ExpandExcerptDirection::Down => (0, line_count),
+            ExpandExcerptDirection::UpAndDown => (line_count, line_count),
+        };
+        self.expand_excerpt_ranges(anchors, lines_before, lines_after, cx);
+    }
+
+    pub fn expand_excerpt_gap(
+        &mut self,
+        anchor: Anchor,
+        lines_before: u32,
+        lines_after: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.expand_excerpt_ranges([anchor], lines_before, lines_after, cx);
+    }
+
+    fn expand_excerpt_ranges(
+        &mut self,
+        anchors: impl IntoIterator<Item = Anchor>,
+        lines_before: u32,
+        lines_after: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if lines_before == 0 && lines_after == 0 {
             return;
         }
 
@@ -283,29 +308,19 @@ impl MultiBuffer {
                 }
 
                 if needs_expand {
-                    match direction {
-                        ExpandExcerptDirection::Up => {
-                            range.context.start.row =
-                                range.context.start.row.saturating_sub(line_count);
-                            range.context.start.column = 0;
-                        }
-                        ExpandExcerptDirection::Down => {
-                            range.context.end.row = (range.context.end.row + line_count)
-                                .min(excerpt.buffer_snapshot(&snapshot).max_point().row);
-                            range.context.end.column = excerpt
-                                .buffer_snapshot(&snapshot)
-                                .line_len(range.context.end.row);
-                        }
-                        ExpandExcerptDirection::UpAndDown => {
-                            range.context.start.row =
-                                range.context.start.row.saturating_sub(line_count);
-                            range.context.start.column = 0;
-                            range.context.end.row = (range.context.end.row + line_count)
-                                .min(excerpt.buffer_snapshot(&snapshot).max_point().row);
-                            range.context.end.column = excerpt
-                                .buffer_snapshot(&snapshot)
-                                .line_len(range.context.end.row);
-                        }
+                    if lines_before > 0 {
+                        range.context.start.row =
+                            range.context.start.row.saturating_sub(lines_before);
+                        range.context.start.column = 0;
+                    }
+                    if lines_after > 0 {
+                        range.context.end.row = range
+                            .context
+                            .end
+                            .row
+                            .saturating_add(lines_after)
+                            .min(buffer_snapshot.max_point().row);
+                        range.context.end.column = buffer_snapshot.line_len(range.context.end.row);
                     }
                 }
 
@@ -902,6 +917,29 @@ impl MultiBuffer {
             source: BufferEditSource::User,
         });
         cx.notify();
+    }
+}
+
+impl MultiBufferSnapshot {
+    /// Checks whether the live excerpt context differs from the supplied default ranges.
+    pub fn has_expanded_excerpts_for_path(
+        &self,
+        path: &PathKey,
+        buffer_id: BufferId,
+        ranges: impl IntoIterator<Item = Range<Point>>,
+        context_line_count: u32,
+    ) -> bool {
+        if self.path_for_buffer(buffer_id) != Some(path) {
+            return false;
+        }
+        let Some(buffer) = self.buffer_for_id(buffer_id) else {
+            return false;
+        };
+        let defaults = build_excerpt_ranges(ranges, context_line_count, buffer);
+        let defaults = MultiBuffer::merge_excerpt_ranges(&defaults);
+        self.excerpts_for_buffer(buffer_id)
+            .map(|excerpt| excerpt.context.to_point(buffer))
+            .ne(defaults.into_iter().map(|excerpt| excerpt.context))
     }
 }
 

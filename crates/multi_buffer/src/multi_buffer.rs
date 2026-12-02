@@ -5675,6 +5675,44 @@ impl MultiBufferSnapshot {
         Some(excerpts.item()?.range.clone())
     }
 
+    pub fn excerpt_gap_lengths(&self, anchor: Anchor) -> Option<(u32, u32)> {
+        let anchor = anchor.excerpt_anchor()?;
+        let target = anchor.try_seek_target(self)?;
+        let mut excerpts = self.excerpts.cursor::<ExcerptSummary>(());
+        excerpts.seek(&target, Bias::Left);
+        let excerpt = excerpts
+            .item()
+            .filter(|excerpt| excerpt.contains(&anchor, self))?;
+        let buffer = excerpt.buffer_snapshot(self);
+        let buffer_id = excerpt.buffer_id;
+        let context = excerpt.range.context.to_point(buffer);
+
+        excerpts.prev();
+        let first_gap_row = excerpts
+            .item()
+            .filter(|previous| previous.buffer_id == buffer_id)
+            .map_or(0, |previous| {
+                previous.range.context.end.to_point(buffer).row + 1
+            });
+        excerpts.seek(&target, Bias::Left);
+        excerpts.next();
+        let last_gap_row = excerpts
+            .item()
+            .filter(|next| next.buffer_id == buffer_id)
+            .map_or(buffer.max_point().row, |next| {
+                next.range
+                    .context
+                    .start
+                    .to_point(buffer)
+                    .row
+                    .saturating_sub(1)
+            });
+        Some((
+            context.start.row.saturating_sub(first_gap_row),
+            last_gap_row.saturating_sub(context.end.row),
+        ))
+    }
+
     pub fn excerpt_boundaries_in_range<R, T>(
         &self,
         range: R,

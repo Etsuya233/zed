@@ -795,6 +795,17 @@ pub trait Addon: 'static {
         None
     }
 
+    fn render_buffer_header_actions(
+        &self,
+        _: &PathKey,
+        _: &ExcerptBoundaryInfo,
+        _: &language::BufferSnapshot,
+        _: &Window,
+        _: &App,
+    ) -> Option<AnyElement> {
+        None
+    }
+
     fn extend_buffer_header_context_menu(
         &self,
         menu: ui::ContextMenu,
@@ -1029,6 +1040,8 @@ pub struct Editor {
     minimap_visibility: MinimapVisibility,
     offset_content: bool,
     disable_expand_excerpt_buttons: bool,
+    excerpt_gap_double_click: bool,
+    pending_excerpt_gap_click: Option<navigation::PendingExcerptGapClick>,
     delegate_expand_excerpts: bool,
     delegate_open_excerpts: bool,
     enable_lsp_data: bool,
@@ -2419,6 +2432,8 @@ impl Editor {
             show_line_numbers: (!full_mode).then_some(false),
             use_relative_line_numbers: None,
             disable_expand_excerpt_buttons: !full_mode,
+            excerpt_gap_double_click: false,
+            pending_excerpt_gap_click: None,
             delegate_expand_excerpts: false,
             delegate_open_excerpts: false,
             enable_lsp_data: full_mode,
@@ -12738,6 +12753,11 @@ pub enum EditorEvent {
         excerpt_anchors: Vec<Anchor>,
         lines: u32,
         direction: ExpandExcerptDirection,
+    },
+    ExpandExcerptGapRequested {
+        rhs_anchor: Anchor,
+        lines_before: u32,
+        lines_after: u32,
     },
     OpenExcerptsRequested {
         selections_by_buffer: HashMap<BufferId, (Vec<Range<BufferOffset>>, Option<u32>)>,

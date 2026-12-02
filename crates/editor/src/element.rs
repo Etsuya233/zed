@@ -2827,13 +2827,31 @@ impl EditorElement {
                     available_width + em_width - px(5.)
                 };
 
+                let position = point(
+                    git_gutter_width + px(1.),
+                    line_height
+                        * (DisplayRow(start_row.0 + ix as u32).as_f64() - scroll_position.y) as f32
+                        + px(1.),
+                );
+                let origin = gutter_hitbox.origin + position;
+                let bounds = Bounds::new(origin, size(width, line_height));
                 let toggle = IconButton::new(("expand", ix), icon_name)
                     .icon_color(Color::Custom(cx.theme().colors().editor_line_number))
                     .icon_size(IconSize::Custom(rems(editor_font_size / window.rem_size())))
                     .width(width)
                     .on_click(move |_, window, cx| {
                         editor.update(cx, |editor, cx| {
-                            editor.expand_excerpt(start_anchor, direction, window, cx);
+                            if editor.excerpt_gap_double_click {
+                                editor.expand_excerpt_gap_step(
+                                    start_anchor,
+                                    direction,
+                                    bounds,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                editor.expand_excerpt(start_anchor, direction, window, cx);
+                            }
                         });
                     })
                     .tooltip(Tooltip::for_action_title(
@@ -2842,17 +2860,44 @@ impl EditorElement {
                     ))
                     .into_any_element();
 
-                let position = point(
-                    git_gutter_width + px(1.),
-                    line_height
-                        * (DisplayRow(start_row.0 + ix as u32).as_f64() - scroll_position.y) as f32
-                        + px(1.),
-                );
-                let origin = gutter_hitbox.origin + position;
-
                 Some((toggle, origin))
             })
             .collect()
+    }
+
+    fn paint_excerpt_gap_mouse_handler(&self, gutter: &Hitbox, window: &mut Window, cx: &App) {
+        if !self.editor.read(cx).excerpt_gap_double_click {
+            return;
+        }
+
+        let editor = self.editor.clone();
+        let gutter = gutter.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture
+                || editor.read(cx).pending_excerpt_gap_click.is_none()
+            {
+                return;
+            }
+
+            editor.update(cx, |editor, cx| {
+                // The first click can move or remove the arrow before the second click arrives.
+                if let Some(click) = editor.pending_excerpt_gap_click.take()
+                    && event.button == MouseButton::Left
+                    && event.click_count == 2
+                    && click.bounds.contains(&event.position)
+                    && gutter.is_hovered(window)
+                {
+                    editor.expand_excerpt_gap(
+                        click.anchor,
+                        click.rhs_anchor,
+                        click.remaining,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            });
+        });
     }
 
     fn layout_line_numbers(
@@ -5620,6 +5665,7 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        self.paint_excerpt_gap_mouse_handler(&layout.gutter_hitbox, window, cx);
         window.with_element_namespace("crease_toggles", |window| {
             for crease_toggle in layout.crease_toggles.iter_mut().flatten() {
                 crease_toggle.paint(window, cx);
