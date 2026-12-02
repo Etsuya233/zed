@@ -65,13 +65,22 @@ fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
 /// A credentials provider that stores credentials in the system keychain.
 struct KeychainCredentialsProvider;
 
+fn credential_target(url: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(target_os = "windows")]
+    return format!("{}:{url}", paths::APP_NAME).into();
+
+    #[cfg(not(target_os = "windows"))]
+    return url.into();
+}
+
 impl CredentialsProvider for KeychainCredentialsProvider {
     fn read_credentials<'a>(
         &'a self,
         url: &'a str,
         cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<Option<(String, Vec<u8>)>>> + 'a>> {
-        async move { cx.update(|cx| cx.read_credentials(url)).await }.boxed_local()
+        let target = credential_target(url);
+        async move { cx.update(|cx| cx.read_credentials(&target)).await }.boxed_local()
     }
 
     fn write_credentials<'a>(
@@ -81,8 +90,9 @@ impl CredentialsProvider for KeychainCredentialsProvider {
         password: &'a [u8],
         cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        let target = credential_target(url);
         async move {
-            cx.update(move |cx| cx.write_credentials(url, username, password))
+            cx.update(move |cx| cx.write_credentials(&target, username, password))
                 .await
         }
         .boxed_local()
@@ -108,7 +118,8 @@ impl CredentialsProvider for KeychainCredentialsProvider {
         url: &'a str,
         cx: &'a AsyncApp,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-        async move { cx.update(move |cx| cx.delete_credentials(url)).await }.boxed_local()
+        let target = credential_target(url);
+        async move { cx.update(move |cx| cx.delete_credentials(&target)).await }.boxed_local()
     }
 }
 

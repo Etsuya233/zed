@@ -1,0 +1,59 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Zedeti" Manufacturer="Zedeti" Version="$(var.Version)"
+           UpgradeCode="897701EF-B893-47A6-A4B1-BA6B92774127" Scope="perUser">
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Zedeti is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ZedetiIcon" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="ZedetiIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Zedeti">
+          <Component Id="Editor" Guid="8F11B950-813D-4FDC-9CD2-605486184417">
+            <File Id="EditorExecutable" Name="Zedeti.exe" Source="$(var.BuildDirectory)\zed.exe" />
+            <File Id="ConPTY" Source="$(var.BuildDirectory)\conpty.dll" />
+            <File Id="License" Name="LICENSE.txt" Source="$(var.LicenseFile)" />
+            <Shortcut Id="ZedetiShortcut" Directory="ProgramMenuFolder" Name="Zedeti"
+                      Target="[#EditorExecutable]" WorkingDirectory="INSTALLFOLDER" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+            <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\Zedeti\Installer" Name="Editor"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+            <Component Id="AmdGpuServices" Guid="93B90DDA-8B2E-4ABF-846C-F32B4E12E4F2">
+              <File Id="AmdGpuServicesDll" Source="$(var.AmdGpuServices)" />
+              <File Id="AmdGpuServicesLicense" Source="$(var.AmdLicense)" />
+              <RegistryValue Root="HKCU" Key="Software\Zedeti\Installer" Name="AmdGpuServices"
+                             Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+          <Directory Id="BinFolder" Name="bin">
+            <Component Id="Cli" Guid="7CA114D7-1E08-4148-95F4-A103D1C5A891">
+              <File Id="CliExecutable" Name="zedeti.exe" Source="$(var.BuildDirectory)\cli.exe" />
+              <RemoveFolder Id="RemoveBinFolder" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\Zedeti\Installer" Name="Cli"
+                             Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+          </Directory>
+          <Directory Id="ConsoleFolder" Name="x64">
+            <Component Id="Console" Guid="6B8F6477-E5D1-4601-B738-24EFBD2B003E">
+              <File Id="OpenConsole" Source="$(var.BuildDirectory)\OpenConsole.exe" />
+              <RemoveFolder Id="RemoveConsoleFolder" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\Zedeti\Installer" Name="Console"
+                             Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Zedeti" Title="Zedeti" Level="1">
+      <ComponentRef Id="Editor" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="Console" />
+      <ComponentRef Id="AmdGpuServices" />
+    </Feature>
+  </Package>
+</Wix>

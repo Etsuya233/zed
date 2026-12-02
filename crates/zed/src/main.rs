@@ -5,8 +5,8 @@ mod reliability;
 mod watcher_debug;
 mod zed;
 
-// Ensure the binary name stays in sync with APP_NAME so that the paths used
-// at runtime (data dir, config dir, etc.) match what the binary is called.
+// Windows packaging installs the shared Cargo `zed` target as Zedeti.exe.
+#[cfg(not(target_os = "windows"))]
 const _: () = assert!(
     paths::APP_NAME_LOWERCASE
         .as_bytes()
@@ -501,6 +501,8 @@ fn main() {
         zed_actions::init();
 
         release_channel::init(app_version, cx);
+        #[cfg(target_os = "windows")]
+        cx.set_app_identity(release_channel::app_identifier(), paths::APP_NAME);
         gpui_tokio::init(cx);
         if let Some(app_commit_sha) = app_commit_sha {
             AppCommitSha::set_global(app_commit_sha, cx);
@@ -666,7 +668,9 @@ fn main() {
         AppState::set_global(app_state.clone(), cx);
 
         watcher_debug::init(app_state.clone(), cx);
-        auto_update::init(client.clone(), cx);
+        let update_disabled_reason = cfg!(target_os = "windows")
+            .then_some("Install a newer Zedeti release to update this copy.");
+        auto_update::init(client.clone(), update_disabled_reason, cx);
         dap_adapters::init(cx);
         auto_update_ui::init(cx);
         reliability::init(client.clone(), app_state.workspace_store.clone(), cx);
@@ -2182,7 +2186,7 @@ struct Args {
     /// This overrides the default platform-specific data directory location.
     /// On macOS, the default is `~/Library/Application Support/Zed`.
     /// On Linux/FreeBSD, the default is `$XDG_DATA_HOME/zed`.
-    /// On Windows, the default is `%LOCALAPPDATA%\Zed`.
+    /// On Windows, the default is `%LOCALAPPDATA%\Zedeti`.
     #[arg(long, value_name = "DIR", verbatim_doc_comment)]
     user_data_dir: Option<String>,
 

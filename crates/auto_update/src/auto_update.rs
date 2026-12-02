@@ -264,7 +264,11 @@ struct GlobalAutoUpdate(Option<Entity<AutoUpdater>>);
 
 impl Global for GlobalAutoUpdate {}
 
-pub fn init(client: Arc<Client>, cx: &mut App) {
+struct AutoUpdateDisabledReason(&'static str);
+
+impl Global for AutoUpdateDisabledReason {}
+
+pub fn init(client: Arc<Client>, disabled_reason: Option<&'static str>, cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|_, action, window, cx| check(action, window, cx));
 
@@ -273,6 +277,11 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
         });
     })
     .detach();
+
+    if let Some(reason) = disabled_reason {
+        cx.set_global(AutoUpdateDisabledReason(reason));
+        return;
+    }
 
     let version = release_channel::AppVersion::global(cx);
     let auto_updater = cx.new(|cx| {
@@ -308,6 +317,20 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
 }
 
 pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
+    if let Some(reason) = cx
+        .try_global::<AutoUpdateDisabledReason>()
+        .map(|reason| reason.0)
+    {
+        drop(window.prompt(
+            gpui::PromptLevel::Info,
+            "Automatic updates are unavailable",
+            Some(reason),
+            &["OK"],
+            cx,
+        ));
+        return;
+    }
+
     if let Some(message) = option_env!("ZED_UPDATE_EXPLANATION")
         .map(ToOwned::to_owned)
         .or_else(|| env::var("ZED_UPDATE_EXPLANATION").ok())
@@ -1439,7 +1462,7 @@ mod tests {
                 }
             });
             let client = Client::new(clock, fake_client_http, cx);
-            crate::init(client, cx);
+            crate::init(client, None, cx);
         });
 
         let auto_updater = cx.update(|cx| AutoUpdater::get(cx).expect("auto updater should exist"));

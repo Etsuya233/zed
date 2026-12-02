@@ -88,7 +88,7 @@ struct Args {
     /// Sets a custom directory for all user data (e.g., database, extensions, logs).
     /// This overrides the default platform-specific data directory location:
     #[cfg_attr(target_os = "macos", doc = "`~/Library/Application Support/Zed`.")]
-    #[cfg_attr(target_os = "windows", doc = "`%LOCALAPPDATA%\\Zed`.")]
+    #[cfg_attr(target_os = "windows", doc = "`%LOCALAPPDATA%\\Zedeti`.")]
     #[cfg_attr(
         not(any(target_os = "windows", target_os = "macos")),
         doc = "`$XDG_DATA_HOME/zed`."
@@ -1163,7 +1163,8 @@ mod windows {
     impl InstalledApp for App {
         fn zed_version_string(&self) -> String {
             format!(
-                "Zed {}{}{} – {}",
+                "{} {}{}{} – {}",
+                paths::APP_NAME,
                 if *release_channel::RELEASE_CHANNEL_NAME == "stable" {
                     "".to_string()
                 } else {
@@ -1235,16 +1236,21 @@ mod windows {
                 let cli = std::env::current_exe()?;
                 let dir = cli.parent().context("no parent path for cli")?;
 
-                // ../Zed.exe is the standard, lib/zed is for MSYS2, ./zed.exe is for the target
-                // directory in development builds.
-                let possible_locations = ["../Zed.exe", "../lib/zed/zed-editor.exe", "./zed.exe"];
-                possible_locations
-                    .iter()
-                    .find_map(|p| dir.join(p).canonicalize().ok().filter(|path| path != &cli))
-                    .context(format!(
-                        "could not find any of: {}",
-                        possible_locations.join(", ")
-                    ))?
+                let installed_app = dir.join("..").join(paths::WINDOWS_APP_EXE);
+                installed_app
+                    .canonicalize()
+                    .ok()
+                    .filter(|path| path != &cli)
+                    .or_else(|| {
+                        // Cargo places cli.exe and zed.exe next to each other.
+                        let is_cargo_cli = cli
+                            .file_stem()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("cli"));
+                        is_cargo_cli
+                            .then(|| dir.join("zed.exe").canonicalize().ok())
+                            .flatten()
+                    })
+                    .with_context(|| format!("could not find {}", installed_app.display()))?
             };
 
             Ok(App(path))

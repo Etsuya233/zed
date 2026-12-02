@@ -43,12 +43,7 @@ pub static RELEASE_CHANNEL: LazyLock<ReleaseChannel> =
 /// The app identifier for the current release channel, Windows only.
 #[cfg(target_os = "windows")]
 pub fn app_identifier() -> &'static str {
-    match *RELEASE_CHANNEL {
-        ReleaseChannel::Dev => "Zed-Editor-Dev",
-        ReleaseChannel::Nightly => "Zed-Editor-Nightly",
-        ReleaseChannel::Preview => "Zed-Editor-Preview",
-        ReleaseChannel::Stable => "Zed-Editor-Stable",
-    }
+    RELEASE_CHANNEL.app_id()
 }
 
 /// The Git commit SHA that Zed was built at.
@@ -204,6 +199,15 @@ impl ReleaseChannel {
 
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
+        #[cfg(target_os = "windows")]
+        match self {
+            ReleaseChannel::Dev => "Zedeti Dev",
+            ReleaseChannel::Nightly => "Zedeti Nightly",
+            ReleaseChannel::Preview => "Zedeti Preview",
+            ReleaseChannel::Stable => "Zedeti",
+        }
+
+        #[cfg(not(target_os = "windows"))]
         match self {
             ReleaseChannel::Dev => "Zed Dev",
             ReleaseChannel::Nightly => "Zed Nightly",
@@ -222,10 +226,18 @@ impl ReleaseChannel {
         }
     }
 
-    /// Returns the application ID that's used by Wayland as application ID
-    /// and WM_CLASS on X11.
-    /// This also has to match the bundle identifier for Zed on macOS.
+    /// Returns the application ID for Wayland, X11, and Windows. It also
+    /// matches the bundle identifier on macOS.
     pub fn app_id(&self) -> &'static str {
+        #[cfg(target_os = "windows")]
+        match self {
+            ReleaseChannel::Dev => "dev.zed.Zedeti-Dev",
+            ReleaseChannel::Nightly => "dev.zed.Zedeti-Nightly",
+            ReleaseChannel::Preview => "dev.zed.Zedeti-Preview",
+            ReleaseChannel::Stable => "dev.zed.Zedeti",
+        }
+
+        #[cfg(not(target_os = "windows"))]
         match self {
             ReleaseChannel::Dev => "dev.zed.Zed-Dev",
             ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
