@@ -20,7 +20,7 @@ index 7c1062e..0510197 100755
  # Keyed on the server jar: an archived cache from another build must never be loaded.
  # Flow: 1st launch records a profile (.aotconf), builds the cache (.aot) on exit.
 diff --git a/src/main/java/org/javacs/JavaLanguageServer.java b/src/main/java/org/javacs/JavaLanguageServer.java
-index f014d34..0dee39f 100644
+index f014d34..bc929f2 100644
 --- a/src/main/java/org/javacs/JavaLanguageServer.java
 +++ b/src/main/java/org/javacs/JavaLanguageServer.java
 @@ -81,6 +81,8 @@ class JavaLanguageServer extends LanguageServer {
@@ -110,32 +110,26 @@ index f014d34..0dee39f 100644
              recreateCompilersAndRefreshState("didChangeWatchedFiles");
          }
      }
-@@ -707,7 +739,23 @@ class JavaLanguageServer extends LanguageServer {
+@@ -707,7 +739,17 @@ class JavaLanguageServer extends LanguageServer {
      public List<TypeHierarchyItem> typeHierarchySubtypes(TypeHierarchyParams params) {
          if (params == null || params.item == null || params.item.uri == null) return List.of();
          var file = Paths.get(params.item.uri);
 -        return new TypeHierarchyProvider(compilerFor(file), moduleRegistry::typeIndexFor, this::compilerFor)
 +        var requestCompiler = compilerFor(file);
 +        if (NAV_ONLY) {
-+            // Build only on explicit subtype requests. Never retain a completion or token index.
 +            moduleRegistry.includeReferenceSources();
-+            var files = FileStore.all().stream()
-+                    .filter(candidate -> canReferenceModule(file, candidate))
-+                    .filter(candidate -> !candidate.getFileName().toString().equals("module-info.java"))
-+                    .toList();
-+            var index = WorkspaceTypeIndex.fromParseTrees(
-+                    () -> files.stream().map(requestCompiler::parse).iterator(),
-+                    (source, name) -> isClasspathTypeForIndexing(source, requestCompiler, name),
-+                    (source, declaration) -> canReferenceModule(declaration, source),
-+                    null);
-+            return new TypeHierarchyProvider(requestCompiler, ignored -> index, this::compilerFor)
-+                    .subtypes(params.item);
++            var qualifiedName = JsonHelper.asString(params.item.data);
++            if (qualifiedName == null) return List.of();
++            return new ImplementationProvider(
++                            requestCompiler, file, 0, 0, this::compilerFor,
++                            this::canReferenceModule, moduleRegistry::batchResolveModulesForFiles)
++                    .directSubtypes(qualifiedName);
 +        }
 +        return new TypeHierarchyProvider(requestCompiler, moduleRegistry::typeIndexFor, this::compilerFor)
                  .subtypes(params.item);
      }
 
-@@ -846,6 +894,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -846,6 +888,7 @@ class JavaLanguageServer extends LanguageServer {
          }
          FileStore.open(params);
          if (newStandaloneFile && compiler != null) compiler.setSourceRoots(FileStore.sourceRoots());
@@ -143,7 +137,7 @@ index f014d34..0dee39f 100644
          if (FileStore.isWorkspaceJavaFile(params.textDocument.uri)) compilerFor(file);
          if (!FileStore.isWorkspaceJavaFile(params.textDocument.uri)) return;
          if (newStandaloneFile) completionIndexScheduler.filesChanged(List.of(file));
-@@ -873,6 +922,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -873,6 +916,7 @@ class JavaLanguageServer extends LanguageServer {
      @Override
      public void didChangeTextDocument(DidChangeTextDocumentParams params) {
          FileStore.change(params);
@@ -151,7 +145,7 @@ index f014d34..0dee39f 100644
          if (!FileStore.isWorkspaceJavaFile(params.textDocument.uri)) return;
          var file = Paths.get(params.textDocument.uri);
          completionIndexScheduler.filesChanged(List.of(file));
-@@ -902,6 +952,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -902,6 +946,7 @@ class JavaLanguageServer extends LanguageServer {
      private boolean serverReadyAnnounced;
 
      void lint(Path file, boolean propagate) {
@@ -159,7 +153,7 @@ index f014d34..0dee39f 100644
          try {
              var requestCompiler = compilerFor(file);
              try (var task = requestCompiler.compile(List.<JavaFileObject>of(new SourceFileObject(file)))) {
-@@ -919,6 +970,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -919,6 +964,7 @@ class JavaLanguageServer extends LanguageServer {
 
      @Override
      public void doAsyncWork() {
@@ -167,7 +161,7 @@ index f014d34..0dee39f 100644
          var file = pendingPropagation;
          if (file == null) return;
          var version = completionIndexVersion.get();
-@@ -1004,6 +1056,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -1004,6 +1050,7 @@ class JavaLanguageServer extends LanguageServer {
      @Override
      public void didCloseTextDocument(DidCloseTextDocumentParams params) {
          FileStore.close(params);
@@ -175,7 +169,7 @@ index f014d34..0dee39f 100644
          if (!FileStore.isWorkspaceJavaFile(params.textDocument.uri)) return;
          // Closing discards the buffer, so the index must go back to the file on disk.
          completionIndexScheduler.filesChanged(List.of(Paths.get(params.textDocument.uri)));
-@@ -1088,6 +1141,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -1088,6 +1135,7 @@ class JavaLanguageServer extends LanguageServer {
          if (!FileStore.isWorkspaceJavaFile(params.textDocument.uri)) return;
          var file = Paths.get(params.textDocument.uri);
          FileStore.save(file);
@@ -183,3 +177,86 @@ index f014d34..0dee39f 100644
          completionIndexScheduler.filesChanged(List.of(file));
          lint(file, false);
          propagateDiagnostics(file);
+diff --git a/src/main/java/org/javacs/provider/ImplementationProvider.java b/src/main/java/org/javacs/provider/ImplementationProvider.java
+index ec3797c..29139c2 100644
+--- a/src/main/java/org/javacs/provider/ImplementationProvider.java
++++ b/src/main/java/org/javacs/provider/ImplementationProvider.java
+@@ -29,6 +29,7 @@ import org.javacs.CompileTask;
+ import org.javacs.CompilerProvider;
+ import org.javacs.FindHelper;
+ import org.javacs.lsp.Location;
++import org.javacs.lsp.TypeHierarchyItem;
+ import org.javacs.navigation.NavigationHelper;
+ import org.javacs.resolve.TypeNames;
+
+@@ -74,6 +75,48 @@ public final class ImplementationProvider {
+         return new ArrayList<>(locations.values());
+     }
+
++    public List<TypeHierarchyItem> directSubtypes(String qualifiedName) {
++        var target = new Target(qualifiedName, null, new String[0], file);
++        var candidates = hierarchyCandidates(target, Set.of(qualifiedName), new HashSet<>());
++        var items = new LinkedHashMap<String, TypeHierarchyItem>();
++        for (var group : compilerGroups(candidates).entrySet()) {
++            try (var task = group.getKey().compile(group.getValue().toArray(Path[]::new))) {
++                var targetType = task.elements.getTypeElement(qualifiedName);
++                if (targetType == null) continue;
++                var erasedTarget = task.types.erasure(targetType.asType());
++                for (var root : task.roots) {
++                    var source = sourcePath(root.getSourceFile().toUri());
++                    if (source == null || !group.getValue().contains(source)) continue;
++                    new TreePathScanner<Void, Void>() {
++                        @Override
++                        public Void visitClass(ClassTree tree, Void unused) {
++                            var element = task.trees.getElement(getCurrentPath());
++                            if (element instanceof TypeElement type
++                                    && !type.getQualifiedName().isEmpty()
++                                    && !type.equals(targetType)
++                                    && task.types.directSupertypes(type.asType()).stream()
++                                            .anyMatch(parent -> task.types.isSameType(
++                                                    task.types.erasure(parent), erasedTarget))) {
++                                var name = type.getQualifiedName().toString();
++                                var location = FindHelper.location(task, getCurrentPath(), type.getSimpleName());
++                                var item = TypeHierarchyProvider.typeHierarchyItem(
++                                        type.getSimpleName().toString(),
++                                        TypeHierarchyProvider.typeSymbolKind(type), name, location);
++                                if (item != null) items.putIfAbsent(name, item);
++                            }
++                            return super.visitClass(tree, unused);
++                        }
++                    }.scan(root, null);
++                }
++            } catch (RuntimeException e) {
++                LOG.warning(String.format(
++                        "[type-hierarchy] skip_group files=%d reason=%s",
++                        group.getValue().size(), e.getMessage()));
++            }
++        }
++        return new ArrayList<>(items.values());
++    }
++
+     private Target target(CompileTask task, Element element) {
+         if (element instanceof TypeElement type) {
+             return new Target(
+diff --git a/src/main/java/org/javacs/provider/TypeHierarchyProvider.java b/src/main/java/org/javacs/provider/TypeHierarchyProvider.java
+index cac9ea2..c20c0ad 100644
+--- a/src/main/java/org/javacs/provider/TypeHierarchyProvider.java
++++ b/src/main/java/org/javacs/provider/TypeHierarchyProvider.java
+@@ -140,7 +140,7 @@ public final class TypeHierarchyProvider {
+         }
+     }
+
+-    private static TypeHierarchyItem typeHierarchyItem(
++    static TypeHierarchyItem typeHierarchyItem(
+             String name, int kind, String qualifiedName, Location location) {
+         if (location == null || location.uri == null) return null;
+         var item = new TypeHierarchyItem();
+@@ -154,7 +154,7 @@ public final class TypeHierarchyProvider {
+         return item;
+     }
+
+-    private static int typeSymbolKind(TypeElement type) {
++    static int typeSymbolKind(TypeElement type) {
+         return switch (type.getKind()) {
+             case INTERFACE, ANNOTATION_TYPE -> SymbolKind.Interface;
+             case ENUM -> SymbolKind.Enum;

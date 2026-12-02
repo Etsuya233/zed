@@ -1,6 +1,6 @@
 # Java 轻量导航（实验版）
 
-目标是在不改 Zedeti 宿主的情况下保留 Tree-sitter 高亮和 Java 语义定义跳转。当前后端是 [JLS v0.12.0](https://github.com/idelice/jls/releases/tag/v0.12.0)（`7bdcea61f4331d272029a5aa629517ec08c6259a`）加仓库内补丁。原版 JLS 的打开/编辑/保存会驱动诊断和补全索引。补丁不注册这些功能，不做自动诊断或补全索引预热，仍维护打开文档和磁盘变更，并按需启动 javac 分析。显式子类查询使用不保留的临时类型索引，因此可能比定义跳转贵。仍需扫描源码，首次请求可能启动 Maven 或 Gradle，且多模块与生成代码解析继承 JLS 的限制。768 MiB 是单 JVM 的堆上限，不是整个工作区的内存上限。
+目标是在不改 Zedeti 宿主的情况下保留 Tree-sitter 高亮和 Java 语义定义跳转。当前后端是 [JLS v0.12.0](https://github.com/idelice/jls/releases/tag/v0.12.0)（`7bdcea61f4331d272029a5aa629517ec08c6259a`）加仓库内补丁。原版 JLS 的打开/编辑/保存会驱动诊断和补全索引。补丁不注册这些功能，不做自动诊断或补全索引预热，仍维护打开文档和磁盘变更，并按需启动 javac 分析。显式子类查询先筛选可能包含直接子类的源码，再用 javac 核对直接父类型，不建立持久补全索引。仍需扫描源码，首次请求可能启动 Maven 或 Gradle，且多模块与生成代码解析继承 JLS 的限制。768 MiB 是单 JVM 的堆上限，不是整个工作区的内存上限。
 
 ## 五个活跃候选与一个实验后端
 
@@ -26,7 +26,7 @@ export PATH="/absolute/path/to/new-jls-checkout/bin:$JAVA_HOME/bin:$PATH"
 cargo build --locked --target wasm32-wasip2
 ```
 
-1. 从这个 shell 启动 Zedeti，使扩展能找到 `jls-nav`。如果应用已运行，重启后再验证 PATH。
+1. 从这个终端用 Zedeti CLI 启动编辑器并打开项目，使扩展能找到 `jls-nav`。如果应用已运行，重启后再验证 PATH。
 2. 安装并保留官方 Java 扩展，借用其 Java 语言定义和 Tree-sitter 高亮。打开 Extensions → **Install Dev Extension**，选择本目录。
 3. 将 `settings.example.json` 的 Java 设定合并到用户设置或三个项目各自的项目设置中。只选择 `java-light-nav`，不要把 `jdtls` 或隐式追加的 `...` 加入列表。原设置中如有其他 Gradle 需求，可不采用样例中的 Gradle 设置。
 4. 将 Spring 的 `complete/`、Hibernate 根目录和 Commons Lang 根目录添加到同一窗口。每根各打开一份 Java 文件。默认 Linux 键位用 F12 查定义，Shift+F12 查实现。检查 LSP 日志中的服务器名，避免把官方 JDT LS 的结果记到新扩展。
