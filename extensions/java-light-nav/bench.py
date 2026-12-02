@@ -11,6 +11,8 @@ import subprocess
 import threading
 import time
 
+from measure import sample
+
 NOW = time.monotonic
 
 
@@ -45,21 +47,9 @@ def matches(result, path, declaration, token):
     return False
 
 
-def stat_groups(groups):
-    totals = dict.fromkeys(groups, 0)
-    for entry in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            data = entry.read_text().rsplit(")", 1)[1].split()
-            group = int(data[2])
-            if group in totals:
-                totals[group] += max(0, int(data[21])) * os.sysconf("SC_PAGE_SIZE")
-        except (OSError, IndexError, ValueError):
-            continue
-    return sum(totals.values())
-
-
 class Client:
-    def __init__(self, command, root, logs):
+    def __init__(self, command, root, logs, settings):
+        self.settings = settings
         self.log = logs.open("wb")
         self.process = subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.log,
@@ -107,7 +97,14 @@ class Client:
                     self.diagnostics += 1
                 if "id" in reply:
                     if name == "workspace/configuration":
-                        result = [{} for _ in reply.get("params", {}).get("items", [])]
+                        result = []
+                        for item in reply.get("params", {}).get("items", []):
+                            section = item.get("section")
+                            value = self.settings
+                            if section:
+                                for part in section.split("."):
+                                    value = value.get(part, {}) if isinstance(value, dict) else {}
+                            result.append(value)
                     else:
                         result = None
                     self.send(id=reply["id"], result=result)
@@ -203,7 +200,7 @@ public class Same {
     ]
 
 
-def exercise(client, case, start, opened, backend):
+def exercise(client, case, start, opened, backend, budget):
     name, root, source, reference, line, target, declaration, token, extra = case
     root_uri = root.as_uri()
     outcome = {}
@@ -212,7 +209,8 @@ def exercise(client, case, start, opened, backend):
             "processId": os.getpid(), "rootUri": root_uri,
             "workspaceFolders": [{"uri": root_uri, "name": name}],
             "capabilities": {"workspace": {"configuration": True, "workspaceFolders": True}},
-        }, 180)
+            "initializationOptions": {"settings": client.settings} if backend == "jdtls" else None,
+        }, min(60, budget))
         capabilities = result["capabilities"]
         if backend == "jls":
             outcome["navigation_only"] = (
@@ -226,10 +224,10 @@ def exercise(client, case, start, opened, backend):
                 "uri": path.as_uri(), "languageId": "java", "version": 1,
                 "text": path.read_text(),
             }})
-        opened.wait(timeout=max(1, 180 - (NOW() - start)))
+        opened.wait(timeout=max(1, budget - (NOW() - start)))
         params = document(source, reference, line)
         params["position"]["character"] += reference.index(token)
-        deadline = start + 180
+        deadline = start + budget
         while NOW() < deadline:
             request_start = NOW()
             try:
@@ -244,8 +242,8 @@ def exercise(client, case, start, opened, backend):
                 outcome["first_correct_seconds"] = round(NOW() - start, 3)
                 outcome["first_correct_request_ms"] = round((NOW() - request_start) * 1000, 1)
                 break
+            outcome["last_wrong_definition"] = response
             if backend == "jls":
-                outcome["wrong_definition"] = response
                 return outcome
             time.sleep(2)
         if "first_correct_seconds" not in outcome:
@@ -280,23 +278,43 @@ def exercise(client, case, start, opened, backend):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--synthetic", action="store_true")
+    parser.add_argument("--startup-limit", type=int, default=180, metavar="SECONDS")
+    parser.add_argument("--root-settings", type=Path, help="JSON object with settings keyed by root name")
+    parser.add_argument("--trace", type=Path, help="Write one-second RSS and cumulative CPU samples")
+    parser.add_argument("--gradle-home", type=Path, help="Include Gradle daemon PIDs from a fresh dedicated Gradle home")
     parser.add_argument("backend", choices=["jls", "jdtls"])
     parser.add_argument("projects", type=Path)
     parser.add_argument("logs", type=Path)
     parser.add_argument("command", nargs=argparse.REMAINDER, help="absolute executable path and arguments")
     args = parser.parse_args()
+    if not 30 <= args.startup_limit <= 600:
+        parser.error("--startup-limit must be between 30 and 600 seconds")
     if not args.command or not Path(args.command[0]).is_absolute():
         parser.error("supply an absolute command path")
     args.logs.mkdir(parents=True, exist_ok=True)
     test_cases = synthetic_cases(args.logs.resolve()) if args.synthetic else cases(args.projects.resolve())
     start = NOW()
     clients = {}
-    samples = []
+    samples, trace = [], []
+    settings = json.loads(args.root_settings.read_text()) if args.root_settings else {}
     stop = threading.Event()
 
-    def sample():
+    def monitor():
+        next_trace = 0
+        max_cpu = 0
         while not stop.is_set():
-            samples.append(stat_groups([client.process.pid for client in clients.values()]))
+            groups = [client.process.pid for client in clients.values()]
+            if args.gradle_home:
+                groups += [int(path.name.split("-")[1].split(".")[0])
+                           for path in args.gradle_home.glob("daemon/*/daemon-*.out.log")]
+            observed = sample(groups, groups=True, extra_roots=groups)
+            max_cpu = max(max_cpu, observed["cpu_seconds"])
+            samples.append(observed["rss_mib"])
+            elapsed = NOW() - start
+            if elapsed >= next_trace:
+                trace.append({"seconds": round(elapsed, 3), **observed,
+                              "cpu_high_water_seconds": max_cpu})
+                next_trace = elapsed + 1
             stop.wait(0.1)
 
     worker = None
@@ -307,12 +325,12 @@ def main():
         for name, root, *_ in test_cases:
             command = [arg.replace("{root}", str(root)).replace("{name}", name)
                        for arg in args.command]
-            clients[name] = Client(command, root, args.logs / f"{name}.stderr")
-        worker = threading.Thread(target=sample)
+            clients[name] = Client(command, root, args.logs / f"{name}.stderr", settings.get(name, {}))
+        worker = threading.Thread(target=monitor)
         worker.start()
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(clients)) as executor:
             opened = threading.Barrier(len(clients))
-            requests = {case[0]: executor.submit(exercise, clients[case[0]], case, start, opened, args.backend)
+            requests = {case[0]: executor.submit(exercise, clients[case[0]], case, start, opened, args.backend, args.startup_limit)
                         for case in test_cases}
             outcome = {name: task.result() for name, task in requests.items()}
             qualified = all("first_correct_seconds" in result for result in outcome.values())
@@ -340,12 +358,15 @@ def main():
     report = {
         "roots": outcome,
         "all_roots_ready_seconds": max(r["first_correct_seconds"] for r in outcome.values()) if qualified else None,
-        "observed_peak_rss_mib": round(max(samples, default=0) / 2**20, 1),
-        "idle_rss_mib": round(sum(idle_samples) / len(idle_samples) / 2**20, 1)
+        "observed_peak_rss_mib": round(max(samples, default=0), 1),
+        "idle_rss_mib": round(sum(idle_samples) / len(idle_samples), 1)
                         if idle_samples else None,
         "cpu_seconds_by_root": cpu,
         "cumulative_cpu_seconds": round(sum(cpu.values()), 3) if all(x is not None for x in cpu.values()) else None,
     }
+    if args.trace:
+        args.trace.write_text(json.dumps(trace, indent=2) + "\n")
+        report["trace_cpu_high_water_seconds"] = max((row["cpu_high_water_seconds"] for row in trace), default=0)
     print(json.dumps(report, indent=2))
     return 0 if qualified else 1
 
