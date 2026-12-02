@@ -246,5 +246,160 @@
       "commons": 15.188307
     },
     "cumulative_cpu_seconds": 53.229
+  },
+  "jdtls-followup-new-import": {
+    "roots": {
+      "spring": {
+        "first_correct_seconds": 31.883,
+        "first_correct_request_ms": 23606.2,
+        "repeat_correct_ms": [
+          38.0,
+          43.9,
+          62.2
+        ],
+        "diagnostic_notifications": 4
+      },
+      "hibernate": {
+        "definition_timeouts": 6,
+        "first_correct_seconds": 209.301,
+        "first_correct_request_ms": 21019.2,
+        "repeat_correct_ms": [
+          15.6,
+          15.5,
+          10.4
+        ],
+        "error": "typeHierarchy/subtypes",
+        "diagnostic_notifications": 2
+      },
+      "commons": {
+        "first_correct_seconds": 23.929,
+        "first_correct_request_ms": 15652.9,
+        "repeat_correct_ms": [
+          15.1,
+          8.8,
+          12.7
+        ],
+        "implementation": {
+          "correct": true,
+          "ms": 17202.9
+        },
+        "diagnostic_notifications": 5
+      }
+    },
+    "all_roots_ready_seconds": 209.301,
+    "observed_peak_rss_mib": 4359.8,
+    "idle_rss_mib": 4335.4,
+    "cpu_seconds_by_root": {
+      "spring": 46.008976000000004,
+      "hibernate": 173.45538399999998,
+      "commons": 68.683717
+    },
+    "cumulative_cpu_seconds": 288.148,
+    "trace_cpu_high_water_seconds": 440.14
+  },
+  "jls-followup-warm": {
+    "roots": {
+      "spring": {
+        "navigation_only": true,
+        "first_correct_seconds": 4.202,
+        "first_correct_request_ms": 2242.3,
+        "repeat_correct_ms": [
+          38.0,
+          38.0,
+          20.0
+        ],
+        "diagnostic_notifications": 0
+      },
+      "hibernate": {
+        "navigation_only": true,
+        "first_correct_seconds": 5.66,
+        "first_correct_request_ms": 3700.5,
+        "repeat_correct_ms": [
+          31.8,
+          17.9,
+          36.4
+        ],
+        "hierarchy": {
+          "correct": true,
+          "ms": 1424.9
+        },
+        "diagnostic_notifications": 0
+      },
+      "commons": {
+        "navigation_only": true,
+        "first_correct_seconds": 7.89,
+        "first_correct_request_ms": 5930.6,
+        "repeat_correct_ms": [
+          18.8,
+          16.4,
+          19.2
+        ],
+        "implementation": {
+          "correct": true,
+          "ms": 1628.8
+        },
+        "diagnostic_notifications": 0
+      }
+    },
+    "all_roots_ready_seconds": 7.89,
+    "observed_peak_rss_mib": 592.7,
+    "idle_rss_mib": 592.7,
+    "cpu_seconds_by_root": {
+      "spring": 4.651611,
+      "hibernate": 10.377581,
+      "commons": 19.164281000000003
+    },
+    "cumulative_cpu_seconds": 34.193,
+    "trace_cpu_high_water_seconds": 34.03
+  },
+  "jdtls-followup-warm": {
+    "roots": {
+      "spring": {
+        "first_correct_seconds": 16.941,
+        "first_correct_request_ms": 2948.8,
+        "repeat_correct_ms": [
+          102.0,
+          65.1,
+          64.9
+        ],
+        "diagnostic_notifications": 10
+      },
+      "hibernate": {
+        "definition_timeouts": 2,
+        "first_correct_seconds": 87.436,
+        "first_correct_request_ms": 13428.2,
+        "repeat_correct_ms": [
+          18.4,
+          16.0,
+          8.8
+        ],
+        "error": "typeHierarchy/subtypes",
+        "diagnostic_notifications": 1011
+      },
+      "commons": {
+        "first_correct_seconds": 15.188,
+        "first_correct_request_ms": 1194.9,
+        "repeat_correct_ms": [
+          36.6,
+          7.4,
+          16.4
+        ],
+        "implementation": {
+          "correct": true,
+          "ms": 1590.6
+        },
+        "diagnostic_notifications": 5
+      }
+    },
+    "all_roots_ready_seconds": 87.436,
+    "observed_peak_rss_mib": 4062.1,
+    "idle_rss_mib": 4045.3,
+    "cpu_seconds_by_root": {
+      "spring": 47.842119000000004,
+      "hibernate": 255.637037,
+      "commons": 19.912578999999997
+    },
+    "cumulative_cpu_seconds": 323.392,
+    "trace_cpu_high_water_seconds": 425.48
   }
 }

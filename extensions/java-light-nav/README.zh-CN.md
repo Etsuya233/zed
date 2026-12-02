@@ -99,3 +99,40 @@ DISPLAY=:1 timeout 130s ./bench-gui.py EDITOR_PID WINDOW_ID /absolute/path/to/gu
 ```
 
 已记录每次正确落点的观测延迟、采样轨迹及错误状态。较早的脚本尝试有一次在切换缓冲区时未打开行号对话框，不纳入数据。最终脚本用文件查找器的 `:行:列` 后缀避免该问题，并先验证引用光标仍在目标符号内。 [GUI 原始数据](results.gui-hot.json)
+
+## 补测：修复项目导入条件后的 JDT LS
+
+上轮三个 JDT LS JVM 均已初始化，并非语言服务器无法运行。旧 Eclipse 日志与 Spring Gradle 9.3.1 daemon 日志明确报缺 Java 17 编译工具链。Hibernate 旧日志停在 Gradle 8.8 项目同步，没有完成证据，不能据此断言 Hibernate 也缺同一工具链。三个导航坐标随后在同一份固定源码的 Zedeti 和 JLS 中已验证。
+
+补测继续使用固定版 JDT LS、OpenJDK 25.0.2+10-69、每根 32–768 MiB 堆、SerialGC 和同一 4 核配额、16 GiB 上限的 Cloud 实例。给构建侧另提供 Temurin 17.0.21.1+2，保留 Maven 依赖缓存，Spring 使用仓库已有的 Maven 构建而不尝试 Gradle，Commons 仍用 Maven，Hibernate 仍用仓库固定的 Gradle 8.8。三个项目的提交与已跟踪文件未改。Hibernate 导入产生了未跟踪的 Eclipse `.factorypath`，仅保留在测试检出中。第一次使用新的 JDT 工作区状态和独立 Gradle home，复用已下载的 Gradle wrapper 分发包。暖轮保留该工作区及依赖缓存，重启 JDT LS。两个后端不同时运行测试。
+
+复现时按机器路径设置 `JAVA_HOME`（JDK 25）、`JDTLS_HOME`、`GRADLE_USER_HOME`（本实验专用），在 Gradle home 的 `gradle.properties` 设置 `org.gradle.java.installations.paths=/path/to/jdk17,/path/to/jdk25`。需将代理和可信 CA 正常配置给 Maven/Gradle，此次没有关闭 TLS 验证。为 Eclipse 指定可写用户目录，并按本机路径创建以下客户端设置文件。
+
+```json
+{
+  "spring": {"java": {"import": {"gradle": {"enabled": false}, "maven": {"enabled": true}}}},
+  "hibernate": {"java": {"import": {"gradle": {"user": {"home": "/path/to/dedicated-gradle-home"}}}}}
+}
+```
+
+```sh
+timeout -k 10s 410s ./bench.py --startup-limit 300 --root-settings root-settings.json \
+  --gradle-home "$GRADLE_USER_HOME" --trace jdtls-trace.json \
+  jdtls /path/to/projects /path/to/jdtls-logs "$PWD/bench-jdtls.sh" '/path/to/jdtls-state/{name}'
+timeout -k 10s 410s ./bench.py --startup-limit 300 --trace jls-trace.json \
+  jls /path/to/projects /path/to/jls-logs /path/to/jls/bin/jls-nav
+```
+
+每次定义请求限 30 秒，JDT LS 在 300 秒就绪窗口内对超时请求发取消后重试。脚本继承项目及依赖缓存，冷暖不得混算。采样覆盖进程组以及其可见后代，对独立 Gradle home 还纳入 daemon 日志对应 PID。轨迹每约一秒落一条记录，峰值来自更密的约 100 ms 采样。CPU 主要用轨迹中的进程统计高水位，包含可见的已回收子进程和专用 Gradle daemon。未保留进程组、父子关系或 daemon PID 的后台进程可能漏计。JSON 里的 `wait4` 累计 CPU 单列，不能代替含独立 daemon 的轨迹口径。
+
+| 补测 LSP 轮次 | 三根定义全部就绪 | 采样峰值 RSS | 空闲 RSS | CPU 至就绪¹ | 全测量窗口 CPU¹ |
+|---|---:|---:|---:|---:|---:|
+| JLS 保留依赖缓存、重启 | 7.890 s | 592.7 MiB | 592.7 MiB | 29.98 s | 34.03 s |
+| JDT LS 新项目导入 | 209.301 s | 4,359.8 MiB | 4,335.4 MiB | 321.57 s | 440.14 s |
+| JDT LS 保留工作区状态、重启 | 87.436 s | 4,062.1 MiB | 4,045.3 MiB | 313.08 s | 425.48 s |
+
+¹ 就绪 CPU 取三根完成后首个约一秒间隔采样点，整轮 CPU 取采样高水位。整轮还包含重复定义、进阶断言、空闲观察和退出前采样，因此墙钟窗口不等长（约 39、270、147 秒）。JDT 暖轮前停止专用 Gradle daemon，保留构建缓存和 JDT 状态，计入随后启动的 daemon，避免把前轮 CPU 混入本轮。暖轮 Gradle 仍判定 Hibernate 项目需重新同步，不代表始终已打开且不需同步的工作区。
+
+补齐环境后，JDT LS 两轮均通过三根定义和九次重复定义，Commons 实现也通过。Hibernate 是两轮最后就绪的一根，分别有六次和两次定义请求超时后才正确返回。两轮 Hibernate `typeHierarchy/subtypes` 仍各超时 30 秒，不算通过。Hibernate 新导入时观察到 Gradle 在等 HTTPS 依赖元数据，随后构建成功，未观察到 cgroup OOM。Maven 两根的 Eclipse 日志仍报系统 JRE 21 缺 `ct.sym`，但未阻止本次定义和 Commons 实现断言。JLS 暖轮同时通过 Hibernate 直接子类、Commons 实现且没有自动诊断通知。
+
+**针对这组三根的导航任务，选择 JLS。** 暖轮中它的峰值、空闲内存和达到相同定义就绪条件前的 CPU 都更低。JDT LS 完成导入后也能快速跳转，部分重复请求比 JLS 更快。这里测的是导航专用 JLS 与带项目同步、诊断的 JDT LS 实际工作量，没有把 JDT LS 裁剪为同等功能。每种状态只运行一次，这不是不同机器、项目或后端配置的通用资源比例，也不是 GUI 对照。 [逐根断言](results.lsp.json) · [JLS 暖轮轨迹](results.jls-warm-trace.json) · [JDT LS 新导入轨迹](results.jdtls-import-trace.json) · [JDT LS 暖轮轨迹](results.jdtls-warm-trace.json)

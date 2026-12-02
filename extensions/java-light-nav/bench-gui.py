@@ -129,7 +129,7 @@ def main():
         stop.set()
         worker.join()
 
-    report = {"phase": "hot navigation with previously verified imports and open workspace",
+    report = {"phase": "hot navigation with previously verified definitions in an open workspace",
               "observations": rows, "error": failure,
               "measured_seconds": round(NOW() - started, 3),
               "peak_rss_mib": max(row["rss_mib"] for row in trace),

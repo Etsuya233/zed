@@ -1,5 +1,5 @@
 {
-  "phase": "hot navigation with previously verified imports and open workspace",
+  "phase": "hot navigation with previously verified definitions in an open workspace",
   "observations": [
     {
       "round": 1,
