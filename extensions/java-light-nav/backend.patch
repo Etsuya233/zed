@@ -1,11 +1,17 @@
 diff --git a/dist/launch_linux.sh b/dist/launch_linux.sh
-index 7c1062e..b8a4842 100755
+index 7c1062e..0510197 100755
 --- a/dist/launch_linux.sh
 +++ b/dist/launch_linux.sh
-@@ -29,6 +29,10 @@ JAVA_BIN="$DIR/linux/bin/java"
+@@ -24,11 +24,15 @@ JLINK_VM_OPTIONS="\
+ --add-opens jdk.compiler/com.sun.tools.javac.processing=ALL-UNNAMED \
+ --add-opens jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED \
+ --add-opens jdk.compiler/com.sun.tools.javac.main=ALL-UNNAMED"
+-DIR=`dirname $0`
++DIR=$(dirname -- "$0")
+ JAVA_BIN="$DIR/linux/bin/java"
  LOGGING_CONFIG="$DIR/linux/conf/logging.properties"
  JLS_JVM_DEFAULT_MEM="-Xmx2g -Xms512m -XX:MaxHeapFreeRatio=50 -XX:MinHeapFreeRatio=20 -XX:+UseStringDeduplication"
- 
+
 +if [ "${JLS_NAV_ONLY:-}" = 1 ]; then
 +    exec "${JLS_JAVA:-$JAVA_BIN}" $JLINK_VM_OPTIONS ${JLS_JVM_OPTS:--Xms32m -Xmx768m -XX:+UseSerialGC} -classpath "$DIR/classpath/*" "$@"
 +fi
@@ -14,29 +20,29 @@ index 7c1062e..b8a4842 100755
  # Keyed on the server jar: an archived cache from another build must never be loaded.
  # Flow: 1st launch records a profile (.aotconf), builds the cache (.aot) on exit.
 diff --git a/src/main/java/org/javacs/JavaLanguageServer.java b/src/main/java/org/javacs/JavaLanguageServer.java
-index f014d34..d9416e9 100644
+index f014d34..0dee39f 100644
 --- a/src/main/java/org/javacs/JavaLanguageServer.java
 +++ b/src/main/java/org/javacs/JavaLanguageServer.java
 @@ -81,6 +81,8 @@ class JavaLanguageServer extends LanguageServer {
      // Null until first compiler initialization; EMPTY for non-Gradle projects.
      ModuleGraph moduleGraph = ModuleGraph.EMPTY;
- 
+
 +    private static final boolean NAV_ONLY = "1".equals(System.getenv("JLS_NAV_ONLY"));
 +    private JsonObject navSettings = new JsonObject();
      final ServerSettings settings = new ServerSettings();
      ProgressReporter progress;
- 
+
 @@ -116,7 +118,7 @@ class JavaLanguageServer extends LanguageServer {
- 
+
      /** Initialize once on first use if the client did not send startup settings. */
      synchronized JavaCompilerService getOrCreateCompiler() {
 -        if (compiler == null) initializeCompilers(new JsonObject());
 +        if (compiler == null) initializeCompilers(NAV_ONLY ? navSettings : new JsonObject());
          return compiler;
      }
- 
+
 @@ -194,6 +196,7 @@ class JavaLanguageServer extends LanguageServer {
- 
+
      /** The index and its external index came from the replaced compiler, so rebuild from scratch. */
      private void refreshStateForCompilerRecreated() {
 +        if (NAV_ONLY) return;
@@ -45,7 +51,7 @@ index f014d34..d9416e9 100644
          if (!active.isEmpty()) completionIndexScheduler.ensureIndexed(active.get(0));
 @@ -308,6 +311,22 @@ class JavaLanguageServer extends LanguageServer {
          FileStore.setWorkspaceRoots(workspaceRoot == null ? Set.of() : Set.of(workspaceRoot));
- 
+
          var c = new JsonObject();
 +        if (NAV_ONLY) {
 +            if (params.initializationOptions != null && params.initializationOptions.isJsonObject()) {
@@ -74,7 +80,7 @@ index f014d34..d9416e9 100644
 +        if (NAV_ONLY) navSettings = nextSettings;
 +        else initializeCompilers(nextSettings);
      }
- 
+
      @Override
 @@ -431,6 +451,18 @@ class JavaLanguageServer extends LanguageServer {
          var compilerInputsChanged = false;
@@ -104,7 +110,32 @@ index f014d34..d9416e9 100644
              recreateCompilersAndRefreshState("didChangeWatchedFiles");
          }
      }
-@@ -846,6 +878,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -707,7 +739,23 @@ class JavaLanguageServer extends LanguageServer {
+     public List<TypeHierarchyItem> typeHierarchySubtypes(TypeHierarchyParams params) {
+         if (params == null || params.item == null || params.item.uri == null) return List.of();
+         var file = Paths.get(params.item.uri);
+-        return new TypeHierarchyProvider(compilerFor(file), moduleRegistry::typeIndexFor, this::compilerFor)
++        var requestCompiler = compilerFor(file);
++        if (NAV_ONLY) {
++            // Build only on explicit subtype requests. Never retain a completion or token index.
++            moduleRegistry.includeReferenceSources();
++            var files = FileStore.all().stream()
++                    .filter(candidate -> canReferenceModule(file, candidate))
++                    .filter(candidate -> !candidate.getFileName().toString().equals("module-info.java"))
++                    .toList();
++            var index = WorkspaceTypeIndex.fromParseTrees(
++                    () -> files.stream().map(requestCompiler::parse).iterator(),
++                    (source, name) -> isClasspathTypeForIndexing(source, requestCompiler, name),
++                    (source, declaration) -> canReferenceModule(declaration, source),
++                    null);
++            return new TypeHierarchyProvider(requestCompiler, ignored -> index, this::compilerFor)
++                    .subtypes(params.item);
++        }
++        return new TypeHierarchyProvider(requestCompiler, moduleRegistry::typeIndexFor, this::compilerFor)
+                 .subtypes(params.item);
+     }
+
+@@ -846,6 +894,7 @@ class JavaLanguageServer extends LanguageServer {
          }
          FileStore.open(params);
          if (newStandaloneFile && compiler != null) compiler.setSourceRoots(FileStore.sourceRoots());
@@ -112,7 +143,7 @@ index f014d34..d9416e9 100644
          if (FileStore.isWorkspaceJavaFile(params.textDocument.uri)) compilerFor(file);
          if (!FileStore.isWorkspaceJavaFile(params.textDocument.uri)) return;
          if (newStandaloneFile) completionIndexScheduler.filesChanged(List.of(file));
-@@ -873,6 +906,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -873,6 +922,7 @@ class JavaLanguageServer extends LanguageServer {
      @Override
      public void didChangeTextDocument(DidChangeTextDocumentParams params) {
          FileStore.change(params);
@@ -120,23 +151,23 @@ index f014d34..d9416e9 100644
          if (!FileStore.isWorkspaceJavaFile(params.textDocument.uri)) return;
          var file = Paths.get(params.textDocument.uri);
          completionIndexScheduler.filesChanged(List.of(file));
-@@ -902,6 +936,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -902,6 +952,7 @@ class JavaLanguageServer extends LanguageServer {
      private boolean serverReadyAnnounced;
- 
+
      void lint(Path file, boolean propagate) {
 +        if (NAV_ONLY) return;
          try {
              var requestCompiler = compilerFor(file);
              try (var task = requestCompiler.compile(List.<JavaFileObject>of(new SourceFileObject(file)))) {
-@@ -919,6 +954,7 @@ class JavaLanguageServer extends LanguageServer {
- 
+@@ -919,6 +970,7 @@ class JavaLanguageServer extends LanguageServer {
+
      @Override
      public void doAsyncWork() {
 +        if (NAV_ONLY) return;
          var file = pendingPropagation;
          if (file == null) return;
          var version = completionIndexVersion.get();
-@@ -1004,6 +1040,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -1004,6 +1056,7 @@ class JavaLanguageServer extends LanguageServer {
      @Override
      public void didCloseTextDocument(DidCloseTextDocumentParams params) {
          FileStore.close(params);
@@ -144,7 +175,7 @@ index f014d34..d9416e9 100644
          if (!FileStore.isWorkspaceJavaFile(params.textDocument.uri)) return;
          // Closing discards the buffer, so the index must go back to the file on disk.
          completionIndexScheduler.filesChanged(List.of(Paths.get(params.textDocument.uri)));
-@@ -1088,6 +1125,7 @@ class JavaLanguageServer extends LanguageServer {
+@@ -1088,6 +1141,7 @@ class JavaLanguageServer extends LanguageServer {
          if (!FileStore.isWorkspaceJavaFile(params.textDocument.uri)) return;
          var file = Paths.get(params.textDocument.uri);
          FileStore.save(file);

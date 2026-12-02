@@ -1,0 +1,51 @@
+# Java 轻量导航（实验版）
+
+目标是在不改 Zedeti 宿主的情况下保留 Tree-sitter 高亮和 Java 语义定义跳转。当前后端是 [JLS v0.12.0](https://github.com/idelice/jls/releases/tag/v0.12.0)（`7bdcea61f4331d272029a5aa629517ec08c6259a`）加仓库内补丁。原版 JLS 的打开/编辑/保存会驱动诊断和补全索引。补丁不注册这些功能，不做自动诊断或补全索引预热，仍维护打开文档和磁盘变更，并按需启动 javac 分析。显式子类查询使用不保留的临时类型索引，因此可能比定义跳转贵。仍需扫描源码，首次请求可能启动 Maven 或 Gradle，且多模块与生成代码解析继承 JLS 的限制。768 MiB 是单 JVM 的堆上限，不是整个工作区的内存上限。
+
+## 五个活跃候选与一个实验后端
+
+Stars 是 2026-12-02 前期查阅的约数，不代表导航正确性。表中只有 JDT LS 与 JLS 能直接接 LSP。
+
+| 候选 | Stars | 性质、适配成本与活动证据 |
+|---|---:|---|
+| Universal Ctags | 7.3k | 标签索引接入容易，不能可靠处理 Java 重载和语义实现关系。[12-01 提交](https://github.com/universal-ctags/ctags/commit/fa4483f0dbcec3a1041a76ac82c646df80bdd294) |
+| JavaParser | 6.2k | AST 和符号解析库，需自建 LSP、项目类路径和增量更新。[12-02 提交](https://github.com/javaparser/javaparser/commit/3dd1babd1dc81fe46c7d517fdc64920df4259451) |
+| OpenGrok | 5.0k | 源码搜索和交叉引用，不能直接作为语义跳转服务器，还需索引服务。[11-25 发布提交](https://github.com/oracle/opengrok/commit/195c8b0e7e2eda2d0205ad77c8850ceff3422376) |
+| Eclipse JDT LS | 2.5k | 真正的 LSP，Zed 已有扩展。项目导入、索引、诊断较完整，选作对照，不假设它必然更耗资源。[12-02 提交](https://github.com/eclipse-jdtls/eclipse.jdt.ls/commit/de10084be86dfbca05a82ac13da16076c12e8160) |
+| Spoon | 2.0k | 源码分析库，需要自建编辑器协议和项目模型。[12-01 提交](https://github.com/INRIA/spoon/commit/b769bbbf333926e4c010063545d512e0d1b825f4) |
+| idelice/jls | 146 | 真正的 LSP，已具备 javac 定义、实现和类型层级。导航专用化改动小，但 Maven/Gradle 多模块尚非完备。[11-24 提交](https://github.com/idelice/jls/commit/d7171efff599d9d5ffdef47c6fbcea0b6b258e33) |
+
+## 在 Zedeti 使用
+
+Linux 上需要 JDK 25、Maven、Git 和 Rust `wasm32-wasip2`。以下命令在本目录执行。
+
+```sh
+export JAVA_HOME=/absolute/path/to/jdk-25
+./build-backend.sh /absolute/path/to/new-jls-checkout
+export PATH="/absolute/path/to/new-jls-checkout/bin:$JAVA_HOME/bin:$PATH"
+cargo build --locked --target wasm32-wasip2
+```
+
+1. 从这个 shell 启动 Zedeti，使扩展能找到 `jls-nav`。如果应用已运行，重启后再验证 PATH。
+2. 安装并保留官方 Java 扩展，借用其 Java 语言定义和 Tree-sitter 高亮。打开 Extensions → **Install Dev Extension**，选择本目录。
+3. 将 `settings.example.json` 的 Java 设定合并到用户设置或三个项目各自的项目设置中。只选择 `java-light-nav`，不要把 `jdtls` 或隐式追加的 `...` 加入列表。原设置中如有其他 Gradle 需求，可不采用样例中的 Gradle 设置。
+4. 将 Spring 的 `complete/`、Hibernate 根目录和 Commons Lang 根目录添加到同一窗口。每根各打开一份 Java 文件。默认 Linux 键位用 F12 查定义，Shift+F12 查实现。检查 LSP 日志中的服务器名，避免把官方 JDT LS 的结果记到新扩展。
+
+## 复现 LSP 对照
+
+```sh
+here=$(pwd)
+./fetch-projects.sh /absolute/path/to/projects
+./bench.py jls /absolute/path/to/projects /absolute/path/to/jls-cold /absolute/path/to/new-jls-checkout/bin/jls-nav
+./bench.py --synthetic jls /absolute/path/to/projects /absolute/path/to/jls-synthetic /absolute/path/to/new-jls-checkout/bin/jls-nav
+```
+
+JDT LS 对照解压 [1.63.0-202610191322 Linux 可用分发包](https://download.eclipse.org/jdtls/milestones/1.63.0/jdt-language-server-1.63.0-202610191322.tar.gz)，设置 `JDTLS_HOME`，同样使用 JDK 25。每根使用独立状态目录。
+
+```sh
+./bench.py jdtls /absolute/path/to/projects /absolute/path/to/jdtls-cold "$here/bench-jdtls.sh" '/absolute/path/to/jdtls-state/{name}'
+```
+
+冷、暖各至少运行一次。冷轮使用新服务器状态和依赖缓存，暖轮保留同一缓存与状态、重启进程并更换日志目录。没有清理系统页缓存时不要称作系统冷启动。两边保持一样的 CPU 配额，不在编译宿主时采集正式对照数据。
+
+harness 同时启动三个独立的 LSP 进程组，打开测试文档。在同一开始时间下计时，以三根均返回正确的目标 URI 和声明区间为就绪，初始阶段上限约 180 秒，单次请求最多 30 秒。实现与子类测试另记。三根定义全部通过后等待 20 秒，再采样 10 秒空闲 RSS。RSS 每 100 ms 对各进程组求和，包含组内子进程但可能漏掉极短峰值，且 RSS 会重复计共享页。CPU 用 Linux `wait4`，计入由服务端等待回收的子孙进程，不保证覆盖脱离进程组或未回收的子孙。严格资源比较应用独占 cgroup（`memory.peak`、`cpu.stat`）复核。LSP 结果不代表编辑器或高亮的实测结果。
