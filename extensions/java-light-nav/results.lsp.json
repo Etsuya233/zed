@@ -210,5 +210,41 @@
       "commons": 13.6599
     },
     "cumulative_cpu_seconds": 45.661
+  },
+  "jdtls-retry-warm": {
+    "roots": {
+      "spring": {
+        "error": "No correct definition before deadline",
+        "diagnostic_notifications": 3
+      },
+      "hibernate": {
+        "definition_timeouts": 6,
+        "error": "No correct definition before deadline",
+        "diagnostic_notifications": 0
+      },
+      "commons": {
+        "first_correct_seconds": 13.053,
+        "first_correct_request_ms": 436.4,
+        "repeat_correct_ms": [
+          22.0,
+          73.1,
+          29.7
+        ],
+        "implementation": {
+          "correct": true,
+          "ms": 690.3
+        },
+        "diagnostic_notifications": 5
+      }
+    },
+    "all_roots_ready_seconds": null,
+    "observed_peak_rss_mib": 795.7,
+    "idle_rss_mib": null,
+    "cpu_seconds_by_root": {
+      "spring": 15.313962,
+      "hibernate": 22.727185,
+      "commons": 15.188307
+    },
+    "cumulative_cpu_seconds": 53.229
   }
 }

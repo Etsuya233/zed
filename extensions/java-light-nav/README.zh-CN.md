@@ -64,3 +64,18 @@ harness 同时启动三个独立的 LSP 进程组，打开测试文档。在同�
 JLS 两轮均通过 Spring、Hibernate、Commons 定义断言。冷、暖轮的 Hibernate 直接子类查询分别为 2.079 s 与 1.263 s，Commons 实现分别为 1.896 s 与 1.971 s。暖轮九次重复定义为 16.3–72.2 ms。两轮没有自动诊断通知，也未声明补全能力。独立的同名类与重载反例命中正确包、文件与声明范围。
 
 正常配置 Cloud CA 与可写用户目录后，JDT LS 两轮均通过 Commons 的定义和实现，但 Spring 与 Hibernate 的定义请求超时，不能用失败轮的 RSS 判断胜负。初次配置不完整的对照轮出现 CA 信任链错误和只读 Maven 用户目录，没有作为正式对照。JLS 的数字说明它在这些断言中可用，不能证明它普遍比完整导入的 JDT LS 更轻。逐项数据见 [results.lsp.json](results.lsp.json)。
+
+JDT LS 另外用同一暖状态重试到 180 秒截止，Commons 定义正确，Spring 未返回预期声明，Hibernate 发出六次请求均超时。仍不满足三根就绪条件。
+
+## 真实 Zedeti 冒烟测试
+
+在 Cloud Linux 上从本仓库基线构建 `zed` 与 CLI，以 Xvfb 和 llvmpipe 启动同一个窗口，共打开三个根。分别用实际的 **Install Dev Extension** 动作加载官方 Java v6.8.30 和本扩展。启用样例配置后，进程树中三个 Java 服务均为 `org.javacs.Main`，未运行 JDT LS。
+
+| 工作区 | 手动操作 | 界面实际结果 |
+|---|---|---|
+| Spring Boot Guide `complete/` | 在 `Application.java:15:27` 按 F12 | 选中同文件第 12 行的 `Application` 声明 |
+| Hibernate ORM | 在 `ConstraintViolationException.java:20:51` 按 F12 | 打开 `JDBCException.java` 并选中第 19 行声明 |
+| Commons Lang | 在 `DefaultExceptionContext.java:42:58` 按 F12 | 打开 `ExceptionContext.java` 并选中第 36 行接口声明 |
+| Commons Lang | 在接口声明按 Shift+F12 | 结果包含 `DefaultExceptionContext.java:42` |
+
+三根的 Java 高亮肉眼可见。类型层级通过 LSP 断言验证，本轮未验证 Zedeti 的类型层级界面。全部操作后取约 10 秒、100 个进程树 RSS 样本，编辑器平均 658.0 MiB，三个子进程合计 591.3 MiB，合计约 1,249.3 MiB（不含 Xvfb，未扣除共享页）。没有采集可对比的 GUI 冷暖耗时、峰值或累计 CPU，不应把上面的 LSP 数字当作 GUI 数据。
