@@ -806,6 +806,10 @@ pub trait Addon: 'static {
         None
     }
 
+    fn always_show_open_file_button(&self) -> bool {
+        false
+    }
+
     fn extend_buffer_header_context_menu(
         &self,
         menu: ui::ContextMenu,

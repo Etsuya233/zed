@@ -2,8 +2,8 @@ use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::HashMap;
 use editor::{
-    Addon, Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer, RowExt,
-    SelectionEffects, SplittableEditor,
+    Addon, DiffStyleControls, Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer,
+    MultiBuffer, RowExt, SelectionEffects, SplittableEditor,
     display_map::{Block, DisplayPoint, DisplayRow, DisplaySnapshot, ToDisplayPoint},
     hover_markdown_style, multibuffer_context_lines,
     scroll::ScrollAnchor,
@@ -16,10 +16,9 @@ use git::{
     parse_git_remote_url,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
-    PromptLevel, Render, StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity,
-    Window, actions,
+    AnyElement, App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, PromptLevel, Render,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window, actions,
 };
 use language::{
     Buffer, BufferId, Capability, DiskState, File, LanguageRegistry, LineEnding,
@@ -40,7 +39,9 @@ use std::{
     sync::Arc,
 };
 use theme::ActiveTheme;
-use ui::{ContextMenu, DiffStat, Disclosure, Divider, Toggleable as _, Tooltip, prelude::*};
+use ui::{
+    ContextMenu, CopyButton, DiffStat, Disclosure, Divider, Toggleable as _, Tooltip, prelude::*,
+};
 use util::{ResultExt, paths::PathStyle, rel_path::RelPath, truncate_and_trailoff};
 use workspace::item::TabTooltipContent;
 use workspace::{
@@ -81,7 +82,7 @@ pub struct CommitView {
     commit: CommitDetails,
     base: Option<Oid>,
     editor: Entity<SplittableEditor>,
-    message: Entity<Markdown>,
+    description: Option<Entity<Markdown>>,
     message_expanded: bool,
     stash: Option<usize>,
     multibuffer: Entity<MultiBuffer>,
@@ -203,6 +204,10 @@ impl Addon for CommitDiffAddon {
         _cx: &App,
     ) -> Option<FileStatus> {
         self.file_statuses.get(&buffer_id).copied()
+    }
+
+    fn always_show_open_file_button(&self) -> bool {
+        true
     }
 
     fn render_buffer_header_actions(
@@ -453,14 +458,7 @@ impl CommitView {
             multibuffer
         });
 
-        let message = cx.new(|cx| {
-            Markdown::new(
-                commit.message.clone(),
-                Some(language_registry.clone()),
-                None,
-                cx,
-            )
-        });
+        let description = Self::new_description(&commit, language_registry.clone(), cx);
 
         let editor = cx.new(|cx| {
             let mut editor = SplittableEditor::new(
@@ -471,7 +469,7 @@ impl CommitView {
                 window,
                 cx,
             );
-            editor.hide_default_file_fold_button();
+            editor.hide_default_diff_controls();
             editor.enable_excerpt_gap_double_click(cx);
             editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
 
@@ -589,7 +587,7 @@ impl CommitView {
             commit,
             base,
             editor,
-            message,
+            description,
             message_expanded: commit_view_settings.expand_description,
             multibuffer,
             stash,
@@ -1279,22 +1277,6 @@ impl CommitView {
             )
     }
 
-    fn render_commit_avatar(
-        &self,
-        sha: &SharedString,
-        size: impl Into<gpui::AbsoluteLength>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
-        CommitAvatar::new(
-            sha,
-            Some(self.commit.author_email.clone()),
-            self.remote.as_ref(),
-        )
-        .size(size)
-        .render(window, cx)
-    }
-
     fn calculate_changed_lines(&self, cx: &App) -> (u32, u32) {
         self.multibuffer.read(cx).snapshot(cx).total_changed_lines()
     }
@@ -1345,193 +1327,210 @@ impl CommitView {
         self.open_file_at_head(&file, window, cx);
     }
 
-    fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn new_description(
+        commit: &CommitDetails,
+        languages: Arc<LanguageRegistry>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Markdown>> {
+        let (_, description) = commit.message.trim().split_once('\n')?;
+        let description = description.trim();
+        if description.is_empty() {
+            return None;
+        }
+        Some(cx.new(|cx| Markdown::new(description.to_owned().into(), Some(languages), None, cx)))
+    }
+
+    fn toggle_description(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.message_expanded = !self.message_expanded;
+        if self.message_expanded {
+            let editor = self.editor.read(cx).rhs_editor().clone();
+            editor.update(cx, |editor, cx| {
+                let offset = editor.scroll_position(cx);
+                // A text anchor would move below the description when its rows are inserted.
+                editor.set_scroll_anchor(
+                    ScrollAnchor {
+                        anchor: Anchor::Min,
+                        offset: gpui::point(offset.x, 0.),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    fn render_commit_summary(
+        &self,
+        commit_view: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let commit = &self.commit;
+        let subject: SharedString = commit
+            .message
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+            .into();
         let author_name = commit.author_name.clone();
         let author_email = commit.author_email.clone();
         let commit_sha = commit.sha.clone();
+        let short_sha = commit_sha.get(..7).unwrap_or(&commit_sha).to_owned();
         let commit_date = time::OffsetDateTime::from_unix_timestamp(commit.commit_timestamp)
             .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-        let date_string = crate::git_timestamp::format_git_timestamp(
+        let date = crate::git_timestamp::format_git_timestamp(
             commit_date,
             time_format::TimestampFormat::MediumAbsolute,
             cx,
         );
+        let avatar = CommitAvatar::new(
+            &commit.sha,
+            Some(author_email.clone()),
+            self.remote.as_ref(),
+        )
+        .size(rems_from_px(28_f32))
+        .render(window, cx);
 
-        let avatar_size = rems_from_px(40_f32);
-        let avatar_size_px = avatar_size.to_pixels(window.rem_size());
-        let gutter_width = self.editor.update(cx, |editor, cx| {
-            let editor = editor.rhs_editor().clone();
-            editor.update(cx, |editor, cx| {
-                let snapshot = editor.snapshot(window, cx);
-                let style = editor.style(cx);
-                let font_id = window.text_system().resolve_font(&style.text.font());
-                let font_size = style.text.font_size.to_pixels(window.rem_size());
-                snapshot
-                    .gutter_dimensions(font_id, font_size, style, window, cx)
-                    .full_width()
-            })
-        });
-        let avatar_min_side_padding = rems_from_px(6_f32).to_pixels(window.rem_size());
-        let avatar_container_min = avatar_size_px + avatar_min_side_padding;
-        let avatar_container_width = gutter_width.max(avatar_container_min);
-
-        let clipboard_has_sha = cx
-            .read_from_clipboard()
-            .and_then(|entry| entry.text())
-            .map_or(false, |clipboard_text| {
-                clipboard_text.trim() == commit_sha.as_ref()
-            });
-
-        let (copy_icon, copy_icon_color) = if clipboard_has_sha {
-            (IconName::Check, Color::Success)
-        } else {
-            (IconName::Copy, Color::Muted)
-        };
-
-        let has_more = self.commit.message.trim().contains('\n');
-        let is_expanded = self.message_expanded;
-        let expand_tooltip = if is_expanded {
-            "Fold Commit Description"
-        } else {
-            "Expand Commit Description"
-        };
-
-        v_flex()
-            .w_full()
-            .py_2p5()
+        h_flex()
+            .debug_selector(|| "commit-summary".into())
+            .flex_1()
+            .min_w_0()
             .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
+            .child(div().flex_none().child(avatar))
             .child(
-                h_flex()
-                    .pr_2p5()
-                    .w_full()
-                    .flex_wrap()
-                    .justify_between()
+                v_flex()
+                    .min_w_0()
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .gap_0p5()
                             .child(
-                                h_flex()
-                                    .flex_none()
-                                    .w(avatar_container_width)
-                                    .justify_center()
-                                    .child(self.render_commit_avatar(
-                                        &commit.sha,
-                                        avatar_size,
-                                        window,
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                v_flex()
-                                    .child(h_flex().gap_1().child(Label::new(author_name)).when(
-                                        has_more,
-                                        |this| {
-                                            this.child(
-                                                Disclosure::new(
-                                                    "commit-message-disclosure",
-                                                    is_expanded,
-                                                )
-                                                .closed_icon(IconName::ExpandVertical)
-                                                .opened_icon(IconName::FoldVertical)
-                                                .tooltip(Tooltip::text(expand_tooltip))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.message_expanded = !this.message_expanded;
-                                                    cx.notify();
-                                                })),
-                                            )
-                                        },
-                                    ))
+                                div()
+                                    .id("commit-subject")
+                                    .min_w_0()
+                                    .tooltip(Tooltip::text(subject.clone()))
                                     .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .child(
-                                                Label::new(date_string)
-                                                    .color(Color::Muted)
-                                                    .size(LabelSize::Small),
-                                            )
-                                            .child(
-                                                Label::new("•")
-                                                    .size(LabelSize::Small)
-                                                    .color(Color::Muted)
-                                                    .alpha(0.5),
-                                            )
-                                            .child(
-                                                Label::new(author_email)
-                                                    .color(Color::Muted)
-                                                    .size(LabelSize::Small),
-                                            ),
+                                        Label::new(subject)
+                                            .single_line()
+                                            .truncate()
+                                            .weight(gpui::FontWeight::SEMIBOLD),
                                     ),
-                            ),
-                    )
-                    .when(self.stash.is_none(), |this| {
-                        this.child(
-                            Button::new("sha", "Commit SHA")
-                                .start_icon(
-                                    Icon::new(copy_icon)
-                                        .size(IconSize::Small)
-                                        .color(copy_icon_color),
+                            )
+                            .when(self.description.is_some(), |this| {
+                                let commit_view = commit_view.downgrade();
+                                let tooltip = if self.message_expanded {
+                                    "Fold Commit Description"
+                                } else {
+                                    "Expand Commit Description"
+                                };
+                                this.child(
+                                    div()
+                                        .debug_selector(|| "commit-description-disclosure".into())
+                                        .flex_none()
+                                        .child(
+                                            Disclosure::new(
+                                                "commit-description-disclosure",
+                                                self.message_expanded,
+                                            )
+                                            .tooltip(Tooltip::text(tooltip))
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    commit_view
+                                                        .update(cx, |view, cx| {
+                                                            view.toggle_description(window, cx)
+                                                        })
+                                                        .log_err();
+                                                },
+                                            ),
+                                        ),
                                 )
-                                .tooltip({
-                                    let commit_sha = commit_sha.clone();
-                                    move |_, cx| {
-                                        Tooltip::with_meta(
-                                            "Copy Commit SHA",
-                                            None,
-                                            commit_sha.clone(),
-                                            cx,
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("commit-author")
+                                    .min_w_0()
+                                    .when(!author_email.is_empty(), |this| {
+                                        this.tooltip(Tooltip::text(author_email))
+                                    })
+                                    .child(
+                                        Label::new(author_name)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted)
+                                            .single_line()
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(Label::new("•").size(LabelSize::Small).color(Color::Muted))
+                            .child(
+                                div().min_w_0().child(
+                                    Label::new(date)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .single_line()
+                                        .truncate(),
+                                ),
+                            )
+                            .when(self.stash.is_none(), |this| {
+                                this.child(
+                                    h_flex()
+                                        .flex_none()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .id("commit-short-sha")
+                                                .tooltip(Tooltip::text(commit_sha.clone()))
+                                                .child(
+                                                    Label::new(short_sha)
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted),
+                                                ),
                                         )
-                                    }
-                                })
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        commit_sha.to_string(),
-                                    ));
-                                }),
-                        )
-                    }),
+                                        .child(
+                                            div()
+                                                .debug_selector(|| "commit-copy-sha".into())
+                                                .child(
+                                                    CopyButton::new("commit-copy-sha", commit_sha)
+                                                        .tooltip_label("Copy Commit SHA"),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    ),
             )
-            .children(self.render_commit_message(avatar_container_width, window, cx))
+            .into_any_element()
     }
 
-    fn render_commit_message(
-        &self,
-        avatar_spacer: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let message = self.commit.message.trim();
-        if message.is_empty() {
-            return None;
-        }
-
+    fn render_commit_description(&self, window: &mut Window, cx: &App) -> Option<impl IntoElement> {
+        let description = self
+            .description
+            .as_ref()
+            .filter(|_| self.message_expanded)?;
         let markdown_style = MarkdownStyle {
             soft_break_as_hard_break: true,
             ..hover_markdown_style(window, cx)
         };
-
-        let is_expanded = self.message_expanded;
-
-        let has_more = message.contains('\n');
-        let collapsed = has_more && !is_expanded;
-        let collapsed_height = window.line_height();
         Some(
-            h_flex()
+            div()
+                .id("commit-description")
+                .debug_selector(|| "commit-description".into())
                 .w_full()
-                .pr_2p5()
-                .child(h_flex().flex_none().w(avatar_spacer))
-                .child(
-                    div().flex_1().min_w_0().child(
-                        div()
-                            .id("commit-message")
-                            .w_full()
-                            .text_sm()
-                            .when(collapsed, |this| this.h(collapsed_height).overflow_hidden())
-                            .child(MarkdownElement::new(self.message.clone(), markdown_style)),
-                    ),
-                ),
+                .px_3()
+                .py_2()
+                .text_sm()
+                .bg(cx.theme().colors().editor_background)
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .block_mouse_except_scroll()
+                .child(MarkdownElement::new(description.clone(), markdown_style)),
         )
     }
 
@@ -1972,7 +1971,7 @@ impl Item for CommitView {
                         window,
                         cx,
                     );
-                    editor.hide_default_file_fold_button();
+                    editor.hide_default_diff_controls();
                     editor.enable_excerpt_gap_double_click(cx);
                     editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
                     editor.rhs_editor().update(cx, |editor, cx| {
@@ -1987,18 +1986,11 @@ impl Item for CommitView {
                     editor
                 }
             });
-            let language_registry = project.read(cx).languages().clone();
-            let message = cx.new(|cx| {
-                Markdown::new(
-                    self.commit.message.clone(),
-                    Some(language_registry),
-                    None,
-                    cx,
-                )
-            });
+            let description =
+                Self::new_description(&self.commit, project.read(cx).languages().clone(), cx);
             Self {
                 editor,
-                message,
+                description,
                 message_expanded: self.message_expanded,
                 multibuffer: self.multibuffer.clone(),
                 commit: self.commit.clone(),
@@ -2022,7 +2014,7 @@ impl Render for CommitView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_stash = self.stash.is_some();
         let editor_is_empty = self.editor.read(cx).rhs_editor().read(cx).is_empty(cx);
-        let header = self.render_header(window, cx).into_any_element();
+        let description = self.render_commit_description(window, cx);
 
         v_flex()
             .key_context(if is_stash { "StashDiff" } else { "CommitDiff" })
@@ -2035,28 +2027,23 @@ impl Render for CommitView {
             .bg(cx.theme().colors().editor_background)
             .map(|this| {
                 if editor_is_empty {
-                    this.child(
-                        div()
-                            .id("commit-header")
-                            .max_h_full()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(header),
-                    )
+                    this.when_some(description, |this, description| {
+                        this.child(
+                            div()
+                                .id("commit-description-scroll")
+                                .max_h_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(description),
+                        )
+                    })
                 } else {
-                    this.child(
-                        div().flex_grow(1.).min_h_0().child(
-                            SplittableEditor::with_scrollable_header(
-                                self.editor.clone(),
-                                div()
-                                    .id("commit-header")
-                                    .w_full()
-                                    .bg(cx.theme().colors().editor_background)
-                                    .block_mouse_except_scroll()
-                                    .child(header),
-                            ),
+                    this.child(div().flex_grow(1.).min_h_0().child(
+                        SplittableEditor::with_scrollable_header(
+                            self.editor.clone(),
+                            div().children(description),
                         ),
-                    )
+                    ))
                 }
             })
             .when(self.is_shallow_boundary, |this| {
@@ -2086,9 +2073,9 @@ impl CommitViewToolbar {
 impl EventEmitter<ToolbarItemEvent> for CommitViewToolbar {}
 
 impl Render for CommitViewToolbar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(commit_view) = self.commit_view.as_ref().and_then(|w| w.upgrade()) else {
-            return div();
+            return div().into_any_element();
         };
 
         let (files, editor) = {
@@ -2123,7 +2110,9 @@ impl Render for CommitViewToolbar {
 
         let sha_for_graph = commit_sha.to_string();
 
-        h_flex()
+        let controls = h_flex()
+            .debug_selector(|| "commit-diff-controls".into())
+            .flex_none()
             .gap_1()
             .children(
                 [
@@ -2195,6 +2184,8 @@ impl Render for CommitViewToolbar {
                         })
                 }),
             )
+            .child(Divider::vertical())
+            .child(DiffStyleControls::new(editor))
             .when(additions > 0 || deletions > 0, |this| {
                 this.child(
                     h_flex()
@@ -2247,7 +2238,18 @@ impl Render for CommitViewToolbar {
                         .tooltip(Tooltip::text(format!("View on {}", provider_name)))
                         .on_click(move |_, _, cx| cx.open_url(&url))
                 }))
-            })
+            });
+
+        let summary = commit_view.update(cx, |view, cx| {
+            view.render_commit_summary(&commit_view, window, cx)
+        });
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(summary)
+            .child(controls)
+            .into_any_element()
     }
 }
 
@@ -2267,6 +2269,8 @@ impl ToolbarItemView for CommitViewToolbar {
             let files = view.files.clone();
             let multibuffer = view.multibuffer.clone();
             self.observations = vec![
+                cx.observe(&entity, |_, _, cx| cx.notify()),
+                cx.observe(&editor, |_, _, cx| cx.notify()),
                 cx.observe_global::<settings::SettingsStore>(|this, cx| {
                     this.presentation = None;
                     cx.notify();
@@ -2298,7 +2302,7 @@ impl ToolbarItemView for CommitViewToolbar {
                 ),
             ];
             self.commit_view = Some(entity.downgrade());
-            return ToolbarItemLocation::PrimaryRight;
+            return ToolbarItemLocation::PrimaryLeft;
         }
         self.commit_view = None;
         ToolbarItemLocation::Hidden
@@ -2677,7 +2681,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_commit_view_scrolls_metadata_before_sticky_file_headers(cx: &mut TestAppContext) {
+    async fn test_commit_view_keeps_summary_visible_with_sticky_file_headers(
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
@@ -2692,6 +2698,35 @@ mod tests {
         let splittable = commit_view.read_with(cx, |view, _| view.editor.clone());
         let rhs = splittable.read_with(cx, |editor, _| editor.rhs_editor().clone());
 
+        cx.update(|window, cx| {
+            let search_bar = cx.new(|cx| search::BufferSearchBar::new(None, window, cx));
+            let location = search_bar.update(cx, |bar, cx| {
+                bar.set_active_pane_item(Some(&commit_view), window, cx)
+            });
+            assert_eq!(location, ToolbarItemLocation::Hidden);
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let copy_button = cx.debug_bounds("commit-copy-sha").expect("copy SHA button");
+        let controls = cx
+            .debug_bounds("commit-diff-controls")
+            .expect("diff controls");
+        let unified = cx.debug_bounds("ICON-DiffUnified").expect("unified toggle");
+        assert!(controls.contains(&unified.center()));
+        assert!(copy_button.right() < controls.left());
+        cx.simulate_click(copy_button.center(), Default::default());
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(commit_view.read(cx).commit.sha.as_ref()),
+            );
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+
         for split in [false, true] {
             if split {
                 splittable.update_in(cx, |editor, window, cx| editor.split(window, cx));
@@ -2704,6 +2739,8 @@ mod tests {
 
             let metadata_rows =
                 splittable.read_with(cx, |editor, _| editor.scrollable_header_rows());
+            assert_eq!(metadata_rows, 0);
+            assert!(cx.debug_bounds("open-file-button").is_some());
             let (file_headers, pointer) = rhs.update(cx, |editor, cx| {
                 let snapshot = editor.display_snapshot(cx);
                 let file_headers: Vec<_> = snapshot
@@ -2725,7 +2762,6 @@ mod tests {
                 panic!("expected both file headers");
             };
             assert_eq!(first_row.0, metadata_rows);
-            assert!(metadata_rows >= 2);
             if let Some(lhs) = splittable.read_with(cx, |editor, _| editor.lhs_editor().cloned()) {
                 lhs.update(cx, |editor, cx| {
                     let snapshot = editor.display_snapshot(cx);
@@ -2747,18 +2783,7 @@ mod tests {
                 cx.update(|window, cx| window.draw(cx).clear(cx));
             };
 
-            send_scroll(-1., cx);
-            rhs.update(cx, |editor, cx| {
-                let position = editor.scroll_position(cx).y;
-                assert!(position > 0. && position < first_row.as_f64());
-                assert!(
-                    editor
-                        .display_snapshot(cx)
-                        .sticky_header_excerpt(position)
-                        .is_none()
-                );
-            });
-
+            let summary = cx.debug_bounds("commit-summary").expect("commit summary");
             for (row, file) in [(first_row, first_file), (second_row, second_file)] {
                 rhs.update_in(cx, |editor, window, cx| {
                     editor.set_scroll_position(point(0., row.as_f64() + 1.), window, cx);
@@ -2773,6 +2798,8 @@ mod tests {
                         Some(*file),
                     );
                 });
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                assert_eq!(cx.debug_bounds("commit-summary"), Some(summary));
             }
 
             cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -2783,18 +2810,26 @@ mod tests {
             );
         }
 
-        let collapsed_rows = splittable.read_with(cx, |editor, _| editor.scrollable_header_rows());
-        commit_view.update(cx, |view, cx| {
-            view.message_expanded = true;
-            cx.notify();
+        let disclosure = cx
+            .debug_bounds("commit-description-disclosure")
+            .expect("commit description disclosure");
+        rhs.update_in(cx, |editor, window, cx| {
+            editor.set_scroll_position(point(0., 10.), window, cx);
         });
+        cx.simulate_click(disclosure.center(), Default::default());
+        assert!(commit_view.read_with(cx, |view, _| view.message_expanded));
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(
-            splittable.read_with(cx, |editor, _| editor.scrollable_header_rows()) > collapsed_rows
-        );
+        assert!(splittable.read_with(cx, |editor, _| editor.scrollable_header_rows()) > 0);
         assert_eq!(
             rhs.update(cx, |editor, cx| editor.scroll_position(cx).y),
             0.
+        );
+        assert!(cx.debug_bounds("commit-description").is_some());
+        cx.simulate_click(disclosure.center(), Default::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            splittable.read_with(cx, |editor, _| editor.scrollable_header_rows()),
+            0
         );
     }
 

@@ -562,7 +562,7 @@ pub struct SplittableEditor {
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
     last_width: Option<Pixels>,
-    show_default_file_fold_button: bool,
+    show_default_diff_controls: bool,
     scrollable_header: Option<(CustomBlockId, u32)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -575,12 +575,12 @@ struct LhsEditor {
 }
 
 impl SplittableEditor {
-    pub fn hide_default_file_fold_button(&mut self) {
-        self.show_default_file_fold_button = false;
+    pub fn hide_default_diff_controls(&mut self) {
+        self.show_default_diff_controls = false;
     }
 
-    pub fn shows_default_file_fold_button(&self) -> bool {
-        self.show_default_file_fold_button
+    pub fn shows_default_diff_controls(&self) -> bool {
+        self.show_default_diff_controls
     }
 
     pub fn rhs_editor(&self) -> &Entity<Editor> {
@@ -811,7 +811,7 @@ impl SplittableEditor {
             searched_side: None,
             too_narrow_for_split: false,
             last_width: None,
-            show_default_file_fold_button: true,
+            show_default_diff_controls: true,
             scrollable_header: None,
             _subscriptions: subscriptions,
         }

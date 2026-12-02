@@ -105,9 +105,6 @@ impl Render for BufferSearchBar {
             .splittable_editor
             .as_ref()
             .and_then(|weak| weak.upgrade());
-        let show_fold_button = splittable_editor
-            .as_ref()
-            .is_none_or(|editor| editor.read(cx).shows_default_file_fold_button());
         let split_buttons = splittable_editor.map(DiffStyleControls::new);
 
         let collapse_expand_button = if self.needs_expand_collapse_option(cx) {
@@ -146,11 +143,9 @@ impl Render for BufferSearchBar {
                 return h_flex()
                     .pl_0p5()
                     .gap_1()
-                    .when(show_fold_button, |this| {
-                        this.child(collapse_expand_icon_button(
-                            "multibuffer-collapse-expand-empty",
-                        ))
-                    })
+                    .child(collapse_expand_icon_button(
+                        "multibuffer-collapse-expand-empty",
+                    ))
                     .children(split_buttons)
                     .into_any_element();
             }
@@ -158,9 +153,7 @@ impl Render for BufferSearchBar {
             Some(
                 h_flex()
                     .gap_1()
-                    .when(show_fold_button, |this| {
-                        this.child(collapse_expand_icon_button("multibuffer-collapse-expand"))
-                    })
+                    .child(collapse_expand_icon_button("multibuffer-collapse-expand"))
                     .children(split_buttons)
                     .into_any_element(),
             )
@@ -561,6 +554,7 @@ impl ToolbarItemView for BufferSearchBar {
         if let Some(splittable_editor) = item
             .and_then(|item| item.act_as_type(TypeId::of::<SplittableEditor>(), cx))
             .and_then(|entity| entity.downcast::<SplittableEditor>().ok())
+            .filter(|editor| editor.read(cx).shows_default_diff_controls())
         {
             self._splittable_editor_subscription =
                 Some(cx.observe(&splittable_editor, |_, _, cx| {

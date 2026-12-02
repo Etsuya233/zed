@@ -706,7 +706,12 @@ pub(crate) fn render_buffer_header(
     let show_header_background = opaque_window || colors.editor_subheader_background.is_opaque();
 
     let can_open_file = can_open_excerpts && relative_path.is_some();
-    let show_open_file_button = is_selected || header_hovered;
+    let always_show_open_file_button = can_open_file
+        && editor_read
+            .addons
+            .values()
+            .any(|addon| addon.always_show_open_file_button());
+    let show_open_file_button = is_selected || header_hovered || always_show_open_file_button;
     let path_key = multibuffer_snapshot.path_for_buffer(buffer_id);
     let header_actions: SmallVec<[AnyElement; 1]> = editor_read
         .addons
@@ -935,6 +940,7 @@ pub(crate) fn render_buffer_header(
                         ))
                         .child(
                             h_flex()
+                                .when(always_show_open_file_button, |this| this.flex_none())
                                 .gap_2()
                                 .when_some(diff_stat, |this, (added, removed)| {
                                     let ui_font_size =
@@ -976,8 +982,14 @@ pub(crate) fn render_buffer_header(
                                             }));
                                         this.child(
                                             div()
-                                                .when(!show_open_file_button, |this| {
-                                                    this.invisible()
+                                                .map(|this| {
+                                                    if show_open_file_button {
+                                                        this.debug_selector(|| {
+                                                            "open-file-button".into()
+                                                        })
+                                                    } else {
+                                                        this.invisible()
+                                                    }
                                                 })
                                                 .child(button),
                                         )
