@@ -11581,6 +11581,9 @@ mod tests {
             state.current_branch_name = None;
             state.refs.insert("HEAD".into(), sha.to_string());
             state.graph_commits = vec![Arc::new(git::repository::InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha,
                 parents: SmallVec::new(),
                 ref_names: Vec::new(),
@@ -11616,6 +11619,9 @@ mod tests {
             state.current_branch_name = None;
             state.refs.insert("HEAD".into(), sha.to_string());
             state.graph_commits = vec![Arc::new(git::repository::InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha,
                 parents: SmallVec::new(),
                 ref_names: Vec::new(),
@@ -11691,6 +11697,9 @@ mod tests {
                 .into_iter()
                 .map(|sha| {
                     Arc::new(git::repository::InitialGraphCommitData {
+                        author_name: Default::default(),
+                        author_email: Default::default(),
+                        message: Default::default(),
                         sha,
                         parents: SmallVec::new(),
                         ref_names: Vec::new(),

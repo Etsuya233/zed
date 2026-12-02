@@ -1086,6 +1086,7 @@
     "default_width": 240,
   },
   "git_graph": {
+    "button": true,
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
   },

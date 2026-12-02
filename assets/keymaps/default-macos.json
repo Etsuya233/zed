@@ -1763,6 +1763,7 @@
   {
     "context": "GitGraph",
     "bindings": {
+      "cmd-0": "git_graph::ResetFontSize",
       "tab": "git_graph::FocusNextTabStop",
       "shift-tab": "git_graph::FocusPreviousTabStop",
     },

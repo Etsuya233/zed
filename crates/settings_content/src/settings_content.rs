@@ -837,6 +837,8 @@ pub struct GitPanelSettingsContent {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
 pub struct GitGraphSettingsContent {
+    /// Whether to show the Git Graph button in the status bar.
+    pub button: Option<bool>,
     /// Whether to show relative or absolute dates in graph rows.
     ///
     /// Default: absolute

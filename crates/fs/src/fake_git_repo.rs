@@ -295,6 +295,7 @@ impl GitRepository for FakeGitRepository {
     fn load_commit(
         &self,
         _commit: String,
+        _base: Option<Oid>,
         _ignore_shallow_boundary: bool,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::CommitDiff>> {
@@ -688,6 +689,52 @@ impl GitRepository for FakeGitRepository {
 
     fn stash_entries(&self) -> BoxFuture<'static, Result<git::stash::GitStash>> {
         self.with_state_async(false, |state| Ok(state.stash_entries.clone()))
+    }
+
+    fn branches_containing_commit(&self, commit: Oid) -> BoxFuture<'_, Result<Vec<SharedString>>> {
+        self.with_state_async(false, move |state| {
+            let graph = state
+                .graph_commits
+                .iter()
+                .map(|entry| (entry.sha, entry))
+                .collect::<HashMap<_, _>>();
+            let mut pending = vec![commit];
+            let mut descendants = HashSet::default();
+            let mut children = HashMap::<Oid, Vec<Oid>>::default();
+            for entry in &state.graph_commits {
+                for parent in &entry.parents {
+                    children.entry(*parent).or_default().push(entry.sha);
+                }
+            }
+            let mut branches = Vec::new();
+            while let Some(sha) = pending.pop() {
+                if !descendants.insert(sha) {
+                    continue;
+                }
+                if let Some(children) = children.get(&sha) {
+                    pending.extend(children);
+                }
+                if let Some(entry) = graph.get(&sha) {
+                    branches.extend(entry.ref_names.iter().filter_map(|name| {
+                        let name = name.strip_prefix("HEAD -> ").unwrap_or(name);
+                        if name == "HEAD" || name.starts_with("tag: ") || name.ends_with("/HEAD") {
+                            return None;
+                        }
+                        if name.starts_with("refs/") {
+                            Some(name.into())
+                        } else if let Some(remote) = name.split('/').next()
+                            && state.remotes.contains_key(remote)
+                        {
+                            Some(format!("refs/remotes/{name}").into())
+                        } else {
+                            Some(format!("refs/heads/{name}").into())
+                        }
+                    }));
+                }
+            }
+            branches.sort();
+            Ok(branches)
+        })
     }
 
     fn branches(&self) -> BoxFuture<'_, Result<git::repository::BranchesScanResult>> {

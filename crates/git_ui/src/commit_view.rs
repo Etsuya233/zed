@@ -12,7 +12,7 @@ use futures_lite::future::yield_now;
 use git::repository::{CommitDetails, RepoPath};
 use git::status::{FileStatus, StatusCode, TrackedStatus};
 use git::{
-    BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, ParsedGitRemote,
+    BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
 };
 use gpui::{
@@ -77,6 +77,7 @@ pub fn init(cx: &mut App) {
 
 pub struct CommitView {
     commit: CommitDetails,
+    base: Option<Oid>,
     editor: Entity<SplittableEditor>,
     message: Entity<Markdown>,
     message_expanded: bool,
@@ -184,6 +185,8 @@ const FILE_NAMESPACE_SORT_PREFIX: u64 = 1;
 
 #[derive(Clone, Default)]
 pub struct CommitViewOptions {
+    /// Compares this revision directly with the commit instead of its first parent.
+    pub base: Option<Oid>,
     /// The zero-based stash index when displaying a stash instead of a regular
     /// commit.
     pub stash: Option<usize>,
@@ -219,6 +222,11 @@ impl CommitView {
         &self.repository
     }
 
+    #[cfg(test)]
+    pub(crate) fn file_filter(&self) -> Option<&RepoPath> {
+        self.file_filter.as_ref()
+    }
+
     fn open_with_options(
         commit_sha: String,
         repo: WeakEntity<Repository>,
@@ -230,76 +238,71 @@ impl CommitView {
     ) {
         let commit_diff = repo
             .update(cx, |repo, cx| {
-                repo.load_commit_diff(commit_sha.clone(), ignore_shallow_boundary, cx)
+                repo.load_commit_diff_with_base(
+                    commit_sha.clone(),
+                    options.base,
+                    ignore_shallow_boundary,
+                    cx,
+                )
             })
             .ok();
         let commit_details = repo
             .update(cx, |repo, cx| repo.show_commit(commit_sha.clone(), cx))
             .ok();
 
+        let notification_workspace = workspace.clone();
         window
             .spawn(cx, async move |cx| {
-                let commit_diff = commit_diff?;
-                let commit_details = commit_details?;
+                let commit_diff = commit_diff.context("Git repository was closed")?;
+                let commit_details = commit_details.context("Git repository was closed")?;
                 let (commit_diff, commit_details) = futures::join!(commit_diff, commit_details);
-                let mut commit_diff = commit_diff.log_err()?;
-                let commit_details = commit_details.log_err()?;
+                let mut commit_diff = commit_diff?;
+                let commit_details = commit_details?;
 
                 // Filter to specific file if requested
                 if let Some(ref filter_path) = options.file_filter {
                     commit_diff.files.retain(|f| &f.path == filter_path);
                 }
 
-                let repo = repo.upgrade()?;
+                let repo = repo.upgrade().context("Git repository was closed")?;
 
-                workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        let project = workspace.project();
-                        let workspace_entity = cx.entity();
-                        let commit_view = cx.new(|cx| {
-                            CommitView::new(
-                                commit_details,
-                                commit_diff,
-                                repo,
-                                project.clone(),
-                                workspace_entity,
-                                options,
-                                window,
-                                cx,
-                            )
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let comparison_base = options.base;
+                    let project = workspace.project();
+                    let workspace_entity = cx.entity();
+                    let commit_view = cx.new(|cx| {
+                        CommitView::new(
+                            commit_details,
+                            commit_diff,
+                            repo,
+                            project.clone(),
+                            workspace_entity,
+                            options,
+                            window,
+                            cx,
+                        )
+                    });
+
+                    // A dock panel can initiate the request, but the commit view belongs in the center.
+                    let pane = workspace.active_pane();
+                    pane.update(cx, |pane, cx| {
+                        let existing = pane.items().enumerate().find_map(|(index, item)| {
+                            let view = item.downcast::<CommitView>()?;
+                            let view_state = view.read(cx);
+                            (view_state.commit.sha == commit_sha
+                                && view_state.base == comparison_base)
+                                .then(|| (index, view.entity_id()))
                         });
-
-                        let pane = workspace.active_pane();
-                        pane.update(cx, |pane, cx| {
-                            let ix = pane.items().position(|item| {
-                                let commit_view = item.downcast::<CommitView>();
-                                commit_view
-                                    .is_some_and(|view| view.read(cx).commit.sha == commit_sha)
-                            });
-                            if let Some(ix) = ix {
-                                let existing = pane
-                                    .items()
-                                    .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).commit.sha == commit_sha)
-                                    .unwrap();
-
-                                pane.remove_item(existing.item_id(), false, false, window, cx);
-                                pane.add_item(
-                                    Box::new(commit_view),
-                                    true,
-                                    true,
-                                    Some(ix),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                pane.add_item(Box::new(commit_view), true, true, None, window, cx);
-                            }
-                        })
+                        if let Some((ix, existing_item_id)) = existing {
+                            pane.remove_item(existing_item_id, false, false, window, cx);
+                            pane.add_item(Box::new(commit_view), true, true, Some(ix), window, cx);
+                        } else {
+                            pane.add_item(Box::new(commit_view), true, true, None, window, cx);
+                        }
                     })
-                    .log_err()
+                })
             })
-            .detach();
+            .detach_and_notify_err(notification_workspace, window, cx);
     }
 
     fn new(
@@ -313,6 +316,7 @@ impl CommitView {
         cx: &mut Context<Self>,
     ) -> Self {
         let CommitViewOptions {
+            base,
             stash,
             file_filter,
             reveal_file,
@@ -451,6 +455,7 @@ impl CommitView {
 
         Self {
             commit,
+            base,
             editor,
             message,
             message_expanded: commit_view_settings.expand_description,
@@ -740,6 +745,7 @@ impl CommitView {
                                                         stash,
                                                         file_filter,
                                                         reveal_file,
+                                                        ..Default::default()
                                                     },
                                                     false,
                                                     window,
@@ -775,6 +781,7 @@ impl CommitView {
                                         stash,
                                         file_filter: file_filter.clone(),
                                         reveal_file: reveal_file.clone(),
+                                        ..Default::default()
                                     },
                                     true,
                                     window,
@@ -1337,6 +1344,11 @@ impl Item for CommitView {
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
         let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
+        if let Some(base) = self.base {
+            let base = base.to_string();
+            let short_base = base.get(..7).unwrap_or(&base);
+            return format!("{short_base}..{short_sha}").into();
+        }
         let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
         format!("{short_sha} — {subject}").into()
     }
@@ -1514,6 +1526,7 @@ impl Item for CommitView {
                 message_scroll_handle: ScrollHandle::new(),
                 multibuffer: self.multibuffer.clone(),
                 commit: self.commit.clone(),
+                base: self.base,
                 stash: self.stash,
                 repository: self.repository.clone(),
                 project: self.project.clone(),
@@ -1531,17 +1544,21 @@ impl Item for CommitView {
 impl Render for CommitView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_stash = self.stash.is_some();
+        let editor_is_empty = self.editor.read(cx).rhs_editor().read(cx).is_empty(cx);
 
         v_flex()
             .key_context(if is_stash { "StashDiff" } else { "CommitDiff" })
+            .when(editor_is_empty, |this| {
+                // The editor is offscreen until its first excerpt loads, but the tab can already own focus.
+                this.track_focus(&self.focus_handle(cx))
+            })
             .on_action(cx.listener(Self::open_file_at_head_action))
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(self.render_header(window, cx))
-            .when(
-                !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
-                |this| this.child(div().flex_grow(1.).child(self.editor.clone())),
-            )
+            .when(!editor_is_empty, |this| {
+                this.child(div().flex_grow(1.).child(self.editor.clone()))
+            })
             .when(self.is_shallow_boundary, |this| {
                 this.child(self.render_shallow_boundary_notice(cx))
             })

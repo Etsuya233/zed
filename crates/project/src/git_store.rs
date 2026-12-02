@@ -4374,6 +4374,22 @@ impl GitStore {
         let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
         let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
 
+        if let Some(commit) = envelope.payload.contains_commit {
+            let commit = Oid::from_bytes(&commit)?;
+            let ref_names = repository_handle
+                .read_with(&cx, |repository, cx| {
+                    repository.branches_containing_commit(commit, cx)
+                })
+                .await?
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect();
+            return Ok(proto::GitBranchesResponse {
+                commit_branch_membership: Some(proto::CommitBranchMembership { ref_names }),
+                ..Default::default()
+            });
+        }
+
         let branches_scan = repository_handle
             .update(&mut cx, |repository_handle, _| repository_handle.branches())
             .await??;
@@ -4385,6 +4401,7 @@ impl GitStore {
                 .map(|branch| branch_to_proto(&branch))
                 .collect::<Vec<_>>(),
             error: branches_scan.error.map(|error| error.to_string()),
+            commit_branch_membership: None,
         })
     }
     async fn handle_get_default_branch(
@@ -4592,16 +4609,24 @@ impl GitStore {
         let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
         let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
 
+        let base = envelope
+            .payload
+            .base
+            .as_deref()
+            .map(Oid::try_from)
+            .transpose()?;
         let commit_diff = repository_handle
             .update(&mut cx, |repository_handle, cx| {
-                repository_handle.load_commit_diff(
+                repository_handle.load_commit_diff_with_base(
                     envelope.payload.commit,
+                    base,
                     envelope.payload.ignore_shallow_boundary,
                     cx,
                 )
             })
             .await?;
         Ok(proto::LoadCommitDiffResponse {
+            base: base.map(|oid| oid.to_string()),
             files: commit_diff
                 .files
                 .into_iter()
@@ -7394,6 +7419,16 @@ impl Repository {
         ignore_shallow_boundary: bool,
         cx: &App,
     ) -> Task<Result<CommitDiff>> {
+        self.load_commit_diff_with_base(commit, None, ignore_shallow_boundary, cx)
+    }
+
+    pub fn load_commit_diff_with_base(
+        &self,
+        commit: String,
+        base: Option<Oid>,
+        ignore_shallow_boundary: bool,
+        cx: &App,
+    ) -> Task<Result<CommitDiff>> {
         let id = self.id;
         let repository_state = self.repository_state.clone();
         let object_read_limiter = self.object_read_limiter.clone();
@@ -7401,20 +7436,26 @@ impl Repository {
             let _permit = object_read_limiter.acquire_arc().await;
             match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
                 RepositoryState::Local(LocalRepositoryState { backend, .. }) => backend
-                    .load_commit(commit, ignore_shallow_boundary, cx.clone())
+                    .load_commit(commit, base, ignore_shallow_boundary, cx.clone())
                     .await
                     .map(decode_commit_diff),
                 RepositoryState::Remote(RemoteRepositoryState {
                     client, project_id, ..
                 }) => {
+                    let base = base.map(|oid| oid.to_string());
                     let response = client
                         .request(proto::LoadCommitDiff {
                             project_id: project_id.0,
                             repository_id: id.to_proto(),
                             commit,
+                            base: base.clone(),
                             ignore_shallow_boundary,
                         })
                         .await?;
+                    anyhow::ensure!(
+                        response.base == base,
+                        "The remote server does not support comparing these commits"
+                    );
                     Ok(CommitDiff {
                         files: response
                             .files
@@ -9403,6 +9444,41 @@ impl Repository {
         })
     }
 
+    pub fn branches_containing_commit(
+        &self,
+        commit: Oid,
+        cx: &App,
+    ) -> Task<Result<Vec<SharedString>>> {
+        let id = self.id;
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.spawn(async move |_| {
+            let _permit = object_read_limiter.acquire_arc().await;
+            match repository_state.await.map_err(|err| anyhow!(err))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.branches_containing_commit(commit).await
+                }
+                RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                    let response = client
+                        .request(proto::GitGetBranches {
+                            project_id: project_id.0,
+                            repository_id: id.to_proto(),
+                            contains_commit: Some(commit.as_bytes().into()),
+                        })
+                        .await?;
+                    let membership = response
+                        .commit_branch_membership
+                        .context("The remote server does not support commit branch membership")?;
+                    Ok(membership
+                        .ref_names
+                        .into_iter()
+                        .map(SharedString::from)
+                        .collect())
+                }
+            }
+        })
+    }
+
     pub fn branches(&mut self) -> oneshot::Receiver<Result<BranchesScanResult>> {
         let id = self.id;
         self.send_job("branches", None, move |repo, _| async move {
@@ -9415,6 +9491,7 @@ impl Repository {
                         .request(proto::GitGetBranches {
                             project_id: project_id.0,
                             repository_id: id.to_proto(),
+                            contains_commit: None,
                         })
                         .await?;
 
@@ -11378,6 +11455,9 @@ fn log_order_from_proto(log_order: proto::get_initial_graph_data::LogOrder) -> L
 
 fn initial_graph_commit_to_proto(commit: &InitialGraphCommitData) -> proto::InitialGraphCommit {
     proto::InitialGraphCommit {
+        author_name: commit.author_name.to_string(),
+        author_email: commit.author_email.to_string(),
+        message: commit.message.to_string(),
         sha: commit.sha.to_string(),
         parents: commit
             .parents
@@ -11401,6 +11481,9 @@ fn initial_graph_commit_from_proto(
         parents.push(Oid::from_str(parent)?);
     }
     Ok(Arc::new(InitialGraphCommitData {
+        author_name: commit.author_name.into(),
+        author_email: commit.author_email.into(),
+        message: commit.message.into(),
         sha,
         parents,
         ref_names: commit

@@ -9,13 +9,15 @@ use crate::{
     git_status_icon,
     git_timestamp::format_git_timestamp,
 };
-use collections::{BTreeMap, HashMap, IndexSet};
+use collections::{BTreeMap, BTreeSet, HashMap, HashSet, IndexSet};
 use editor::Editor;
 use file_icons::FileIcons;
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
-    repository::{InitialGraphCommitData, LogOrder, LogSource, RepoPath, SearchCommitArgs},
+    repository::{
+        CommitFileStatus, InitialGraphCommitData, LogOrder, LogSource, RepoPath, SearchCommitArgs,
+    },
     status::{FileStatus, StatusCode, TrackedStatus},
 };
 use gpui::{
@@ -53,20 +55,23 @@ use zed_actions::{
     search::{SelectNextMatch, SelectPreviousMatch, ToggleCaseSensitive},
 };
 
+use terminal_view::terminal_panel::TerminalPanel;
 use theme::AccentColors;
 use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
     Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, ContextMenuEntry, DiffStat,
     Disclosure, Divider, HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem,
-    ListItemSpacing, RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
-    TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar, bind_redistributable_columns,
-    prelude::*, redistribute_hidden_fractions, redistribute_hidden_widths,
-    render_redistributable_columns_resize_handles, render_table_header, table_row::TableRow,
+    ListItemSpacing, PopoverMenu, RedistributableColumnsState, ScrollableHandle, Table,
+    TableInteractionState, TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar,
+    bind_redistributable_columns, prelude::*, redistribute_hidden_fractions,
+    redistribute_hidden_widths, render_redistributable_columns_resize_handles, render_table_header,
+    table_row::TableRow,
 };
 use util::{ResultExt, debug_panic};
 use workspace::{
-    ItemNavHistory, ModalView, Workspace,
+    ItemNavHistory, ModalView, Panel, Workspace,
     item::{Item, ItemEvent, TabTooltipContent},
+    notifications::NotifyResultExt,
 };
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
@@ -76,6 +81,9 @@ const LANE_WIDTH: Pixels = px(18.0);
 const LEFT_PADDING: Pixels = px(12.0);
 const LINE_WIDTH: Pixels = px(2.0);
 const RESIZE_HANDLE_WIDTH: f32 = 8.0;
+const COMMIT_FILES_MIN_HEIGHT: f32 = 96.0;
+const COMMIT_DETAILS_MIN_HEIGHT: f32 = 24.0;
+const COMMIT_DETAILS_SPLITTER_HEIGHT: f32 = 1.0;
 const COPIED_STATE_DURATION: Duration = Duration::from_secs(2);
 const COMMIT_TAG_LIST_WIDTH_IN_REMS: Rems = rems(10.);
 const TREE_INDENT: f32 = 20.0;
@@ -106,6 +114,8 @@ impl CopiedState {
 }
 
 struct DraggedSplitHandle;
+
+struct DraggedCommitDetailsSplit;
 
 struct CommitTagPicker {
     picker: Entity<Picker<CommitTagPickerDelegate>>,
@@ -237,10 +247,10 @@ impl ChangedFileEntry {
             .unwrap_or_default()
             .into();
 
-        let status_code = match (&file.old_text, &file.new_text) {
-            (None, Some(_)) => StatusCode::Added,
-            (Some(_), None) => StatusCode::Deleted,
-            _ => StatusCode::Modified,
+        let status_code = match file.status() {
+            CommitFileStatus::Added => StatusCode::Added,
+            CommitFileStatus::Deleted => StatusCode::Deleted,
+            CommitFileStatus::Modified => StatusCode::Modified,
         };
 
         let status = FileStatus::Tracked(TrackedStatus {
@@ -259,6 +269,7 @@ impl ChangedFileEntry {
     fn open_in_commit_view(
         &self,
         commit_sha: &SharedString,
+        base: Option<Oid>,
         repository: &WeakEntity<Repository>,
         workspace: &WeakEntity<Workspace>,
         window: &mut Window,
@@ -270,6 +281,7 @@ impl ChangedFileEntry {
             workspace.clone(),
             CommitViewOptions {
                 file_filter: Some(self.repo_path.clone()),
+                base,
                 ..Default::default()
             },
             window,
@@ -283,6 +295,7 @@ impl ChangedFileEntry {
         depth: usize,
         directory_label: Option<SharedString>,
         commit_sha: SharedString,
+        base: Option<Oid>,
         repository: WeakEntity<Repository>,
         workspace: WeakEntity<Workspace>,
         _cx: &App,
@@ -319,7 +332,14 @@ impl ChangedFileEntry {
             .on_click({
                 let entry = self.clone();
                 move |_, window, cx| {
-                    entry.open_in_commit_view(&commit_sha, &repository, &workspace, window, cx);
+                    entry.open_in_commit_view(
+                        &commit_sha,
+                        base,
+                        &repository,
+                        &workspace,
+                        window,
+                        cx,
+                    );
                 }
             })
             .into_any_element()
@@ -538,7 +558,425 @@ struct SearchState {
     editor: Entity<Editor>,
     state: QueryState,
     matches: IndexSet<Oid>,
+    unfiltered_matches: IndexSet<Oid>,
     selected_index: Option<usize>,
+}
+
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct FilterAuthor {
+    name: SharedString,
+    email: SharedString,
+}
+
+impl From<&InitialGraphCommitData> for FilterAuthor {
+    fn from(commit: &InitialGraphCommitData) -> Self {
+        Self {
+            name: commit.author_name.clone(),
+            email: commit.author_email.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CommitFilters {
+    refs: HashSet<SharedString>,
+    head: bool,
+    authors: HashSet<FilterAuthor>,
+    me_email: Option<SharedString>,
+    message: String,
+    message_case_sensitive: bool,
+    hash: String,
+}
+
+#[derive(Clone, Copy)]
+enum CommitFilterChoices {
+    Refs,
+    Authors,
+}
+
+enum CommitFilterValue {
+    Head,
+    Ref(SharedString),
+    Me,
+    Author(FilterAuthor),
+}
+
+struct CommitFilterOption {
+    value: CommitFilterValue,
+    label: SharedString,
+    search_text: String,
+}
+
+impl CommitFilterOption {
+    fn new(value: CommitFilterValue, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        Self {
+            search_text: label.to_lowercase(),
+            value,
+            label,
+        }
+    }
+}
+
+enum FilterIdentity {
+    Loading,
+    Available(SharedString),
+    Unavailable,
+}
+
+struct CommitFilterPicker {
+    graph: WeakEntity<GitGraph>,
+    repo_id: RepositoryId,
+    choices: CommitFilterChoices,
+    options: Vec<CommitFilterOption>,
+    matches: Vec<usize>,
+    selected_index: usize,
+    identity: FilterIdentity,
+}
+
+impl CommitFilterPicker {
+    fn option(&self, index: usize) -> Option<&CommitFilterOption> {
+        self.options.get(*self.matches.get(index)?)
+    }
+
+    fn filter_options(&mut self, query: &str) {
+        let query = query.to_lowercase();
+        self.matches = self
+            .options
+            .iter()
+            .enumerate()
+            .filter(|(_, option)| {
+                query
+                    .split_whitespace()
+                    .all(|word| option.search_text.contains(word))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.selected_index = 0;
+    }
+}
+
+impl PickerDelegate for CommitFilterPicker {
+    type ListItem = ListItem;
+
+    fn name() -> &'static str {
+        "git-graph-commit-filter"
+    }
+
+    fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
+        match self.choices {
+            CommitFilterChoices::Refs => "Search branches and tags…",
+            CommitFilterChoices::Authors => "Search authors…",
+        }
+        .into()
+    }
+
+    fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(
+        &mut self,
+        index: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) {
+        self.selected_index = index;
+    }
+
+    fn can_select(
+        &self,
+        index: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> bool {
+        self.option(index).is_some_and(|option| {
+            !matches!(option.value, CommitFilterValue::Me)
+                || matches!(self.identity, FilterIdentity::Available(_))
+        })
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        self.filter_options(&query);
+        cx.notify();
+        Task::ready(())
+    }
+
+    fn confirm(&mut self, _secondary: bool, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(option) = self.option(self.selected_index) else {
+            return;
+        };
+        self.graph
+            .update(cx, |graph, cx| {
+                if graph.repo_id != self.repo_id {
+                    return;
+                }
+                let filters = &mut graph.commit_filters;
+                match &option.value {
+                    CommitFilterValue::Head => filters.head = !filters.head,
+                    CommitFilterValue::Ref(name) => {
+                        if !filters.refs.remove(name) {
+                            filters.refs.insert(name.clone());
+                        }
+                    }
+                    CommitFilterValue::Me => {
+                        let FilterIdentity::Available(email) = &self.identity else {
+                            return;
+                        };
+                        if filters.me_email.take().is_none() {
+                            filters.me_email = Some(email.clone());
+                        }
+                    }
+                    CommitFilterValue::Author(author) => {
+                        if !filters.authors.remove(author) {
+                            filters.authors.insert(author.clone());
+                        }
+                    }
+                }
+                graph.on_filters_changed(cx);
+            })
+            .log_err();
+        cx.notify();
+    }
+
+    fn dismissed(&mut self, _window: &mut Window, _cx: &mut Context<Picker<Self>>) {}
+
+    fn render_match(
+        &self,
+        index: usize,
+        selected: bool,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let option = self.option(index)?;
+        let graph = self.graph.upgrade()?;
+        let filters = &graph.read(cx).commit_filters;
+        let checked = match &option.value {
+            CommitFilterValue::Head => filters.head,
+            CommitFilterValue::Ref(name) => filters.refs.contains(name),
+            CommitFilterValue::Me => filters.me_email.is_some(),
+            CommitFilterValue::Author(author) => filters.authors.contains(author),
+        };
+        let status = if matches!(option.value, CommitFilterValue::Me) {
+            match self.identity {
+                FilterIdentity::Loading => Some("Reading Git identity…"),
+                FilterIdentity::Unavailable => Some("Git user.email is unavailable"),
+                FilterIdentity::Available(_) => None,
+            }
+        } else {
+            None
+        };
+
+        Some(
+            ListItem::new(index)
+                .inset(true)
+                .spacing(ListItemSpacing::Sparse)
+                .toggle_state(selected)
+                .disabled(status.is_some())
+                .start_slot::<Div>(div().w_4().when(checked, |slot| {
+                    slot.child(
+                        Icon::new(IconName::Check)
+                            .size(IconSize::Small)
+                            .color(Color::Accent),
+                    )
+                }))
+                .child(Label::new(option.label.clone()).truncate())
+                .end_slot::<Label>(status.map(|status| {
+                    Label::new(status)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                })),
+        )
+    }
+}
+
+impl CommitFilters {
+    fn ref_count(&self) -> usize {
+        self.refs.len() + usize::from(self.head)
+    }
+
+    fn author_count(&self) -> usize {
+        self.authors.len() + usize::from(self.me_email.is_some())
+    }
+
+    fn is_active(&self) -> bool {
+        self.ref_count() > 0 || self.author_count() > 0 || self.has_text_filter()
+    }
+
+    fn has_text_filter(&self) -> bool {
+        !self.message.is_empty() || !self.hash.is_empty()
+    }
+
+    fn ref_names(commit: &InitialGraphCommitData) -> impl Iterator<Item = &str> {
+        commit.ref_names.iter().filter_map(|decoration| {
+            let name = decoration
+                .strip_prefix("HEAD -> ")
+                .unwrap_or(decoration.as_str());
+            (!matches!(name, "" | "HEAD" | "refs/stash")).then_some(name)
+        })
+    }
+
+    fn reachable_from_refs(&self, graph: &GraphData) -> HashSet<Oid> {
+        let mut reachable = HashSet::default();
+        if self.ref_count() == 0 {
+            return reachable;
+        }
+        let mut pending = graph
+            .commits
+            .iter()
+            .filter(|entry| {
+                (self.head
+                    && entry
+                        .data
+                        .ref_names
+                        .iter()
+                        .any(|name| name.as_str() == "HEAD" || name.starts_with("HEAD -> ")))
+                    || Self::ref_names(&entry.data).any(|name| self.refs.contains(name))
+            })
+            .map(|entry| entry.data.sha)
+            .collect::<Vec<_>>();
+        while let Some(oid) = pending.pop() {
+            if reachable.insert(oid)
+                && let Some(entry) = graph
+                    .commit_index
+                    .get(&oid)
+                    .and_then(|index| graph.commits.get(*index))
+            {
+                pending.extend(entry.data.parents.iter().copied());
+            }
+        }
+        reachable
+    }
+
+    fn apply(&self, graph: &GraphData) -> GraphData {
+        let reachable = self.reachable_from_refs(graph);
+        let folded_message = self.message.to_lowercase();
+        let matching = graph
+            .commits
+            .iter()
+            .filter(|entry| {
+                let commit = &entry.data;
+                (self.ref_count() == 0 || reachable.contains(&commit.sha))
+                    && (self.author_count() == 0
+                        || self.authors.contains(&FilterAuthor::from(commit.as_ref()))
+                        || self
+                            .me_email
+                            .as_ref()
+                            .is_some_and(|email| email.eq_ignore_ascii_case(&commit.author_email)))
+                    && (self.message.is_empty()
+                        || if self.message_case_sensitive {
+                            commit.message.contains(&self.message)
+                        } else {
+                            commit.message.to_lowercase().contains(&folded_message)
+                        })
+                    && (self.hash.is_empty() || commit.sha.to_string().starts_with(&self.hash))
+            })
+            .map(|entry| entry.data.sha)
+            .collect::<HashSet<_>>();
+
+        let mut filtered = GraphData::new(graph.accent_colors_count);
+        let mut ancestor_cache = HashMap::<Oid, SmallVec<[Oid; 1]>>::default();
+        filtered.add_commits_with_layout(
+            graph
+                .commits
+                .iter()
+                .filter(|entry| matching.contains(&entry.data.sha))
+                .map(|entry| {
+                    let mut parents = SmallVec::new();
+                    for &oid in &entry.data.parents {
+                        Self::extend_visible_parents(
+                            oid,
+                            graph,
+                            &matching,
+                            &mut ancestor_cache,
+                            &mut parents,
+                        );
+                    }
+                    (&entry.data, parents)
+                }),
+        );
+        if matches!(graph.max_commit_count, AllCommitCount::FullyLoaded(_)) {
+            filtered.max_commit_count = AllCommitCount::FullyLoaded(filtered.commits.len());
+        }
+        filtered
+    }
+
+    fn extend_visible_parents(
+        oid: Oid,
+        graph: &GraphData,
+        matching: &HashSet<Oid>,
+        ancestor_cache: &mut HashMap<Oid, SmallVec<[Oid; 1]>>,
+        parents: &mut SmallVec<[Oid; 1]>,
+    ) {
+        if matching.contains(&oid) {
+            if !parents.contains(&oid) {
+                parents.push(oid);
+            }
+            return;
+        }
+
+        // Walk iteratively so long runs of hidden commits do not grow the call stack.
+        let mut pending = SmallVec::<[(Oid, bool); 1]>::new();
+        pending.push((oid, false));
+        while let Some((oid, parents_visited)) = pending.pop() {
+            if ancestor_cache.contains_key(&oid) || matching.contains(&oid) {
+                continue;
+            }
+            let Some(entry) = graph
+                .commit_index
+                .get(&oid)
+                .and_then(|index| graph.commits.get(*index))
+            else {
+                ancestor_cache.insert(oid, SmallVec::new());
+                continue;
+            };
+            if !parents_visited {
+                pending.push((oid, true));
+                pending.extend(
+                    entry
+                        .data
+                        .parents
+                        .iter()
+                        .copied()
+                        .map(|parent| (parent, false)),
+                );
+                continue;
+            }
+
+            let mut ancestors = SmallVec::new();
+            for &parent in &entry.data.parents {
+                if matching.contains(&parent) {
+                    if !ancestors.contains(&parent) {
+                        ancestors.push(parent);
+                    }
+                } else if let Some(visible) = ancestor_cache.get(&parent) {
+                    for &ancestor in visible {
+                        if !ancestors.contains(&ancestor) {
+                            ancestors.push(ancestor);
+                        }
+                    }
+                }
+            }
+            ancestor_cache.insert(oid, ancestors);
+        }
+
+        if let Some(ancestors) = ancestor_cache.get(&oid) {
+            for &ancestor in ancestors {
+                if !parents.contains(&ancestor) {
+                    parents.push(ancestor);
+                }
+            }
+        }
+    }
 }
 
 struct SplitState {
@@ -583,6 +1021,8 @@ actions!(
     [
         /// Opens the Git Graph Tab.
         Open,
+        /// Restores the Git Graph to the configured UI font size.
+        ResetFontSize,
         /// Focuses the search field.
         FocusSearch,
         /// Focuses the next git graph tab stop.
@@ -615,12 +1055,18 @@ fn timestamp_format() -> &'static [BorrowedFormatItem<'static>] {
 
 #[derive(Clone, Debug, RegisterSetting)]
 pub(crate) struct GitGraphSettings {
+    button: bool,
     pub date_style: GitDateStyle,
 }
 
 impl Settings for GitGraphSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self {
+            button: content
+                .git_graph
+                .as_ref()
+                .and_then(|graph| graph.button)
+                .unwrap_or(true),
             date_style: content.git_graph.as_ref().unwrap().date_style.unwrap(),
         }
     }
@@ -906,6 +1352,7 @@ struct GraphData {
     next_color: BranchColor,
     accent_colors_count: usize,
     commits: Vec<Rc<CommitEntry>>,
+    commit_index: HashMap<Oid, usize>,
     max_commit_count: AllCommitCount,
     max_lanes: usize,
     lines: Vec<Rc<CommitLine>>,
@@ -922,6 +1369,7 @@ impl GraphData {
             next_color: BranchColor(0),
             accent_colors_count,
             commits: Vec::default(),
+            commit_index: HashMap::default(),
             max_commit_count: AllCommitCount::NotLoaded,
             max_lanes: 0,
             lines: Vec::default(),
@@ -935,6 +1383,7 @@ impl GraphData {
         self.lane_colors.clear();
         self.parent_to_lanes.clear();
         self.commits.clear();
+        self.commit_index.clear();
         self.lines.clear();
         self.active_commit_lines.clear();
         self.active_commit_lines_by_parent.clear();
@@ -963,10 +1412,22 @@ impl GraphData {
     }
 
     fn add_commits(&mut self, commits: &[Arc<InitialGraphCommitData>]) {
-        self.commits.reserve(commits.len());
-        self.lines.reserve(commits.len() / 2);
+        self.add_commits_with_layout(
+            commits
+                .iter()
+                .map(|commit| (commit, commit.parents.clone())),
+        );
+    }
 
-        for commit in commits.iter() {
+    fn add_commits_with_layout<'a>(
+        &mut self,
+        commits: impl Iterator<Item = (&'a Arc<InitialGraphCommitData>, SmallVec<[Oid; 1]>)>,
+    ) {
+        let (minimum_count, _) = commits.size_hint();
+        self.commits.reserve(minimum_count);
+        self.lines.reserve(minimum_count / 2);
+
+        for (commit, parents) in commits {
             let commit_row = self.commits.len();
 
             let commit_lane = self
@@ -1018,52 +1479,49 @@ impl GraphData {
                 }
             }
 
-            commit
-                .parents
-                .iter()
-                .enumerate()
-                .for_each(|(parent_idx, parent)| {
-                    if parent_idx == 0 {
-                        self.lane_states[commit_lane] = LaneState::Active {
-                            parent: *parent,
-                            child: commit.sha,
-                            color: Some(commit_color),
-                            starting_col: commit_lane,
-                            starting_row: commit_row,
-                            destination_column: None,
-                            segments: smallvec![CommitLineSegment::Straight { to_row: usize::MAX }],
-                        };
+            parents.iter().enumerate().for_each(|(parent_idx, parent)| {
+                if parent_idx == 0 {
+                    self.lane_states[commit_lane] = LaneState::Active {
+                        parent: *parent,
+                        child: commit.sha,
+                        color: Some(commit_color),
+                        starting_col: commit_lane,
+                        starting_row: commit_row,
+                        destination_column: None,
+                        segments: smallvec![CommitLineSegment::Straight { to_row: usize::MAX }],
+                    };
 
-                        self.parent_to_lanes
-                            .entry(*parent)
-                            .or_default()
-                            .push(commit_lane);
-                    } else {
-                        let new_lane = self.first_empty_lane_idx();
+                    self.parent_to_lanes
+                        .entry(*parent)
+                        .or_default()
+                        .push(commit_lane);
+                } else {
+                    let new_lane = self.first_empty_lane_idx();
 
-                        self.lane_states[new_lane] = LaneState::Active {
-                            parent: *parent,
-                            child: commit.sha,
-                            color: None,
-                            starting_col: commit_lane,
-                            starting_row: commit_row,
-                            destination_column: None,
-                            segments: smallvec![CommitLineSegment::Curve {
-                                to_column: usize::MAX,
-                                on_row: usize::MAX,
-                                curve_kind: CurveKind::Merge,
-                            },],
-                        };
+                    self.lane_states[new_lane] = LaneState::Active {
+                        parent: *parent,
+                        child: commit.sha,
+                        color: None,
+                        starting_col: commit_lane,
+                        starting_row: commit_row,
+                        destination_column: None,
+                        segments: smallvec![CommitLineSegment::Curve {
+                            to_column: usize::MAX,
+                            on_row: usize::MAX,
+                            curve_kind: CurveKind::Merge,
+                        },],
+                    };
 
-                        self.parent_to_lanes
-                            .entry(*parent)
-                            .or_default()
-                            .push(new_lane);
-                    }
-                });
+                    self.parent_to_lanes
+                        .entry(*parent)
+                        .or_default()
+                        .push(new_lane);
+                }
+            });
 
             self.max_lanes = self.max_lanes.max(self.lane_states.len());
 
+            self.commit_index.insert(commit.sha, commit_row);
             self.commits.push(Rc::new(CommitEntry {
                 data: commit.clone(),
                 lane: commit_lane,
@@ -1072,6 +1530,59 @@ impl GraphData {
         }
 
         self.max_commit_count = AllCommitCount::Loading(self.commits.len());
+    }
+}
+
+pub struct GitGraphButton {
+    git_store: Entity<GitStore>,
+}
+
+impl GitGraphButton {
+    pub fn new(git_store: Entity<GitStore>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&git_store, |_, _, event, cx| {
+            if matches!(
+                event,
+                GitStoreEvent::ActiveRepositoryChanged(_)
+                    | GitStoreEvent::RepositoryAdded
+                    | GitStoreEvent::RepositoryRemoved(_)
+            ) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self { git_store }
+    }
+}
+
+impl Render for GitGraphButton {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible = GitGraphSettings::get_global(cx).button
+            && self.git_store.read(cx).active_repository().is_some();
+        div().when(visible, |this| {
+            this.child(
+                IconButton::new("open-git-graph", IconName::GitGraph)
+                    .icon_size(IconSize::Small)
+                    .aria_label("Open Git Graph")
+                    .tooltip(|_, cx| Tooltip::for_action("Open Git Graph", &Open, cx))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(Open), cx)),
+            )
+        })
+    }
+}
+
+impl workspace::StatusItemView for GitGraphButton {
+    fn set_active_pane_item(
+        &mut self,
+        _: Option<&dyn workspace::ItemHandle>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn hide_setting(&self, _: &App) -> Option<workspace::HideStatusItem> {
+        Some(workspace::HideStatusItem::new(|settings| {
+            settings.git_graph.get_or_insert_default().button = Some(false);
+        }))
     }
 }
 
@@ -1224,13 +1735,32 @@ pub fn open_or_reuse_graph(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let existing = workspace.items_of_type::<GitGraph>(cx).find(|graph| {
+    let matches_graph = |graph: &Entity<GitGraph>| {
         let graph = graph.read(cx);
         graph.repo_id == repo_id && graph.log_source == log_source
+    };
+    let center_graph = workspace.items_of_type::<GitGraph>(cx).find(&matches_graph);
+    let terminal_panel = workspace.panel::<TerminalPanel>(cx);
+    let terminal_graph = terminal_panel.as_ref().and_then(|panel| {
+        panel.read(cx).panes().into_iter().find_map(|pane| {
+            let graph = pane
+                .read(cx)
+                .items_of_type::<GitGraph>()
+                .find(&matches_graph)?;
+            Some((pane.clone(), graph))
+        })
     });
 
-    let git_graph = if let Some(existing) = existing {
+    let git_graph = if let Some(existing) = center_graph {
         workspace.activate_item(&existing, true, true, window, cx);
+        existing
+    } else if let Some((pane, existing)) = terminal_graph {
+        workspace.reveal_panel::<TerminalPanel>(window, cx);
+        pane.update(cx, |pane, cx| {
+            if let Some(index) = pane.index_for_item(&existing) {
+                pane.activate_item(index, true, true, window, cx);
+            }
+        });
         existing
     } else {
         let workspace_handle = workspace.weak_handle();
@@ -1244,7 +1774,16 @@ pub fn open_or_reuse_graph(
                 cx,
             )
         });
-        workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+        if let Some(pane) = terminal_panel.and_then(|panel| panel.read(cx).pane()) {
+            // Add the graph before revealing the panel so activation doesn't start a shell.
+            pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(git_graph.clone()), true, false, None, window, cx);
+            });
+            workspace.reveal_panel::<TerminalPanel>(window, cx);
+            git_graph.focus_handle(cx).focus(window, cx);
+        } else {
+            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+        }
         git_graph
     };
 
@@ -1449,6 +1988,12 @@ impl RefMenuEntry {
     }
 }
 
+struct SelectedCommitBranches {
+    sha: Oid,
+    references: Option<Result<Vec<SharedString>, SharedString>>,
+    expanded: bool,
+}
+
 struct DetailPanelCommitMessage {
     sha: Oid,
     message: Entity<Markdown>,
@@ -1456,9 +2001,13 @@ struct DetailPanelCommitMessage {
 }
 
 pub struct GitGraph {
+    font_size: Option<Pixels>,
     focus_handle: FocusHandle,
     search_state: SearchState,
     graph_data: GraphData,
+    unfiltered_graph: Option<GraphData>,
+    commit_filters: CommitFilters,
+    hash_filter_editor: Entity<Editor>,
     git_store: Entity<GitStore>,
     workspace: WeakEntity<Workspace>,
     context_menu: Option<GitGraphContextMenu>,
@@ -1468,6 +2017,8 @@ pub struct GitGraph {
     /// hidden regardless of whether the table is resizable. `true` means the column is hidden.
     column_visibility: TableRow<bool>,
     selected_entry_idx: Option<usize>,
+    selected_entry_indices: BTreeSet<usize>,
+    selection_anchor: Option<usize>,
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ref_labels_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1476,14 +2027,15 @@ pub struct GitGraph {
     selected_commit_diff: Option<CommitDiff>,
     selected_commit_diff_stats: Option<(usize, usize)>,
     _commit_diff_task: Option<Task<()>>,
+    selected_commit_branches: Option<SelectedCommitBranches>,
+    _selected_commit_branches_task: Option<Task<()>>,
     selected_commit_message: Option<DetailPanelCommitMessage>,
     _selected_commit_message_task: Option<Task<()>>,
     commit_details_split_state: Entity<SplitState>,
     repo_id: RepositoryId,
     changed_files_scroll_handle: UniformListScrollHandle,
     changed_files_view_mode: ChangedFilesViewMode,
-    commit_details_metadata_collapsed: bool,
-    commit_details_message_collapsed: bool,
+    commit_files_ratio: f32,
     changed_files_expanded_dirs: HashMap<RepoPath, bool>,
     pending_select_sha: Option<Oid>,
     nav_history: Option<ItemNavHistory>,
@@ -1491,13 +2043,109 @@ pub struct GitGraph {
 
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection(cx);
         self.graph_data.clear();
+        if let Some(graph) = &mut self.unfiltered_graph {
+            graph.clear();
+        }
         self.search_state.matches.clear();
+        self.search_state.unfiltered_matches.clear();
         self.search_state.selected_index = None;
         self.search_state.state.next_state();
         self.context_menu = None;
         cx.emit(ItemEvent::Edit);
         cx.notify();
+    }
+
+    fn unfiltered_graph(&self) -> &GraphData {
+        self.unfiltered_graph.as_ref().unwrap_or(&self.graph_data)
+    }
+
+    fn unfiltered_graph_mut(&mut self) -> &mut GraphData {
+        self.unfiltered_graph
+            .as_mut()
+            .unwrap_or(&mut self.graph_data)
+    }
+
+    fn refresh_filtered_graph(&mut self, cx: &mut Context<Self>) {
+        if !self.commit_filters.is_active() && self.unfiltered_graph.is_none() {
+            return;
+        }
+        let old_range = self.selected_commit_range();
+        let oid_at = |index: usize| {
+            self.graph_data
+                .commits
+                .get(index)
+                .map(|entry| entry.data.sha)
+        };
+        let selected_oid = self.selected_entry_idx.and_then(oid_at);
+        let selected_oids = self
+            .selected_entry_indices
+            .iter()
+            .filter_map(|index| oid_at(*index))
+            .collect::<Vec<_>>();
+        let anchor_oid = self.selection_anchor.and_then(oid_at);
+
+        if self.commit_filters.is_active() {
+            let filtered = self.commit_filters.apply(self.unfiltered_graph());
+            let previous = std::mem::replace(&mut self.graph_data, filtered);
+            if self.unfiltered_graph.is_none() {
+                self.unfiltered_graph = Some(previous);
+            }
+        } else if let Some(graph) = self.unfiltered_graph.take() {
+            self.graph_data = graph;
+        }
+
+        let indices = &self.graph_data.commit_index;
+        self.selected_entry_indices = selected_oids
+            .iter()
+            .filter_map(|oid| indices.get(oid).copied())
+            .collect();
+        let selected_index = selected_oid
+            .and_then(|oid| indices.get(&oid).copied())
+            .or_else(|| self.selected_entry_indices.first().copied());
+        let anchor = anchor_oid.and_then(|oid| indices.get(&oid).copied());
+        if let Some(index) = selected_index {
+            self.selected_entry_idx = Some(index);
+            self.selection_anchor = anchor.or(Some(index));
+            if self
+                .graph_data
+                .commits
+                .get(index)
+                .map(|entry| entry.data.sha)
+                != selected_oid
+                || self.selected_commit_range() != old_range
+            {
+                self.load_selection_details(index, ScrollStrategy::Nearest, cx);
+            }
+        } else if selected_oid.is_some() {
+            self.clear_selection(cx);
+        }
+        self.hovered_entry_idx = None;
+        self.refresh_visible_search_matches();
+        if self
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| menu.target_entry_index.is_some())
+        {
+            self.context_menu = None;
+        }
+        cx.notify();
+    }
+
+    fn on_filters_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_filtered_graph(cx);
+        let selected_index = self.selected_entry_idx;
+        self.table_interaction_state.update(cx, |state, cx| {
+            if let Some(index) = selected_index {
+                state
+                    .scroll_handle
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
+            } else {
+                state.set_scroll_offset(point(px(0.0), px(0.0)));
+            }
+            cx.notify();
+        });
     }
 
     /// Computes the height of a single commit row in the git graph.
@@ -1506,8 +2154,7 @@ impl GitGraph {
     /// required so that the canvas's float math and the `uniform_list` layout
     /// (which snaps to device pixels) agree on row positions; otherwise rows
     /// drift apart as the user scrolls when `ui_font_size` is fractional.
-    fn row_height(window: &Window, _cx: &App) -> Pixels {
-        let rem_size = window.rem_size();
+    fn row_height_at(window: &Window, rem_size: Pixels) -> Pixels {
         let line_height = window.text_style().line_height_in_pixels(rem_size);
         let raw = line_height + ROW_VERTICAL_PADDING;
         let scale = window.scale_factor();
@@ -1515,8 +2162,12 @@ impl GitGraph {
         (raw * scale).round() / scale
     }
 
+    fn row_height(&self, window: &Window) -> Pixels {
+        Self::row_height_at(window, self.font_size.unwrap_or_else(|| window.rem_size()))
+    }
+
     fn visible_row_count(&self, window: &Window, cx: &App) -> usize {
-        let row_height = Self::row_height(window, cx);
+        let row_height = self.row_height(window);
         let viewport_height = self
             .table_interaction_state
             .read(cx)
@@ -1647,9 +2298,41 @@ impl GitGraph {
 
         let search_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Search commits…", window, cx);
+            editor.set_placeholder_text("Commit message", window, cx);
             editor
         });
+        let hash_filter_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Commit hash", window, cx);
+            editor
+        });
+        for editor in [&search_editor, &hash_filter_editor] {
+            cx.subscribe(editor, |this, _, event, cx| {
+                if matches!(event, editor::EditorEvent::BufferEdited) {
+                    let message = this.search_state.editor.read(cx).text(cx).trim().to_owned();
+                    let hash = this
+                        .hash_filter_editor
+                        .read(cx)
+                        .text(cx)
+                        .trim()
+                        .to_ascii_lowercase();
+                    if this.commit_filters.message != message || this.commit_filters.hash != hash {
+                        if this.commit_filters.message != message
+                            && !matches!(
+                                &this.search_state.state,
+                                QueryState::Confirmed((query, _)) if query.trim() == message
+                            )
+                        {
+                            this.search("".into(), cx);
+                        }
+                        this.commit_filters.message = message;
+                        this.commit_filters.hash = hash;
+                        this.on_filters_changed(cx);
+                    }
+                }
+            })
+            .detach();
+        }
 
         let table_interaction_state = cx.new(|cx| {
             let mut state = TableInteractionState::new(cx);
@@ -1697,7 +2380,7 @@ impl GitGraph {
                 GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
             },
         );
-        let mut row_height = Self::row_height(window, cx);
+        let mut row_height = Self::row_height_at(window, window.rem_size());
         let mut was_date_style = GitGraphSettings::get_global(cx).date_style;
         let mut was_date_format = ProjectSettings::get_global(cx).git.date_format.clone();
 
@@ -1709,7 +2392,7 @@ impl GitGraph {
                 was_date_format = date_format.clone();
                 cx.notify();
             }
-            let new_row_height = Self::row_height(window, cx);
+            let new_row_height = this.row_height(window);
             if new_row_height != row_height {
                 // The `uniform_list` powering the table caches the item size
                 // from its last layout; invalidate it so it re-measures with
@@ -1724,28 +2407,37 @@ impl GitGraph {
         .detach();
 
         let mut this = GitGraph {
+            font_size: None,
             focus_handle,
             git_store,
             search_state: SearchState {
                 case_sensitive: false,
                 editor: search_editor,
                 matches: IndexSet::default(),
+                unfiltered_matches: IndexSet::default(),
                 selected_index: None,
                 state: QueryState::Empty,
             },
             workspace,
             graph_data: graph,
+            unfiltered_graph: None,
+            commit_filters: CommitFilters::default(),
+            hash_filter_editor,
             _commit_diff_task: None,
             context_menu: None,
             table_interaction_state,
             column_widths,
             column_visibility,
             selected_entry_idx: None,
+            selected_entry_indices: BTreeSet::new(),
+            selection_anchor: None,
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             ref_labels_bounds: Rc::new(Cell::new(None)),
             selected_commit_diff: None,
             selected_commit_diff_stats: None,
+            selected_commit_branches: None,
+            _selected_commit_branches_task: None,
             selected_commit_message: None,
             _selected_commit_message_task: None,
             log_source,
@@ -1754,8 +2446,7 @@ impl GitGraph {
             repo_id,
             changed_files_scroll_handle: UniformListScrollHandle::new(),
             changed_files_view_mode: ChangedFilesViewMode::default(),
-            commit_details_metadata_collapsed: false,
-            commit_details_message_collapsed: false,
+            commit_files_ratio: 0.55,
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
             nav_history: None,
@@ -1777,59 +2468,42 @@ impl GitGraph {
             {
                 match event {
                     GitGraphEvent::FullyLoaded => {
-                        if let Some(pending_sha_index) =
-                            self.pending_select_sha.take().and_then(|oid| {
-                                repository
-                                    .read(cx)
-                                    .get_graph_data(source.clone(), *order)
-                                    .and_then(|data| data.commit_oid_to_index.get(&oid).copied())
-                            })
+                        if let Some(pending_sha_index) = self
+                            .pending_select_sha
+                            .take()
+                            .and_then(|oid| self.graph_data.commit_index.get(&oid).copied())
                         {
                             self.select_entry(pending_sha_index, ScrollStrategy::Nearest, cx);
                         }
-                        let count = match self.graph_data.max_commit_count {
-                            AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
-                                count
-                            }
-                            AllCommitCount::NotLoaded => 0,
-                        };
-                        self.graph_data.max_commit_count = AllCommitCount::FullyLoaded(count);
+                        let graph = self.unfiltered_graph_mut();
+                        graph.max_commit_count = AllCommitCount::FullyLoaded(graph.commits.len());
+                        self.graph_data.max_commit_count =
+                            AllCommitCount::FullyLoaded(self.graph_data.commits.len());
                         cx.notify();
                     }
                     GitGraphEvent::LoadingError => {
                         cx.notify();
                     }
                     GitGraphEvent::CountUpdated(commit_count) => {
-                        let old_count = self.graph_data.commits.len();
-
-                        if let Some(pending_selection_index) =
-                            repository.update(cx, |repository, cx| {
-                                let GraphDataResponse {
-                                    commits,
-                                    is_loading,
-                                    error: _,
-                                } = repository.graph_data(
-                                    source.clone(),
-                                    *order,
-                                    old_count..*commit_count,
-                                    cx,
-                                );
-                                self.graph_data.add_commits(commits);
-
-                                let pending_sha_index = self.pending_select_sha.and_then(|oid| {
-                                    repository.get_graph_data(source.clone(), *order).and_then(
-                                        |data| data.commit_oid_to_index.get(&oid).copied(),
-                                    )
-                                });
-
-                                if !is_loading && pending_sha_index.is_none() {
-                                    self.pending_select_sha.take();
-                                }
-
-                                pending_sha_index
-                            })
+                        let old_count = self.unfiltered_graph().commits.len();
+                        let is_loading = repository.update(cx, |repository, cx| {
+                            let response = repository.graph_data(
+                                source.clone(),
+                                *order,
+                                old_count..*commit_count,
+                                cx,
+                            );
+                            self.unfiltered_graph_mut().add_commits(response.commits);
+                            response.is_loading
+                        });
+                        self.refresh_filtered_graph(cx);
+                        if let Some(pending_selection_index) = self
+                            .pending_select_sha
+                            .and_then(|oid| self.graph_data.commit_index.get(&oid).copied())
                         {
                             self.select_entry(pending_selection_index, ScrollStrategy::Nearest, cx);
+                            self.pending_select_sha.take();
+                        } else if !is_loading {
                             self.pending_select_sha.take();
                         }
 
@@ -2027,7 +2701,7 @@ impl GitGraph {
     ) -> Vec<Vec<AnyElement>> {
         let repository = self.get_repository(cx);
 
-        let row_height = Self::row_height(window, cx);
+        let row_height = self.row_height(window);
 
         let remote = repository.as_ref().and_then(|repository| {
             let remote_url = repository.read(cx).default_remote_url()?;
@@ -2045,9 +2719,13 @@ impl GitGraph {
         if let Some(repository) = repository.as_ref() {
             const FETCH_RANGE: usize = 100;
             repository.update(cx, |repository, cx| {
-                self.graph_data.commits[range.start.saturating_sub(FETCH_RANGE)
-                    ..(range.end + FETCH_RANGE)
-                        .min(self.graph_data.commits.len().saturating_sub(1))]
+                let commits = &self.graph_data.commits;
+                commits
+                    .get(
+                        range.start.saturating_sub(FETCH_RANGE)
+                            ..range.end.saturating_add(FETCH_RANGE).min(commits.len()),
+                    )
+                    .unwrap_or_default()
                     .iter()
                     .for_each(|commit| {
                         repository.fetch_commit_data(commit.data.sha, false, cx);
@@ -2093,7 +2771,7 @@ impl GitGraph {
                     author_email = None;
                 }
 
-                let is_selected = self.selected_entry_idx == Some(idx);
+                let is_selected = self.selected_entry_indices.contains(&idx);
                 let is_matched = self.search_state.matches.contains(&commit.data.sha);
                 let column_label = |label: SharedString| {
                     Label::new(label)
@@ -2168,9 +2846,20 @@ impl GitGraph {
     }
 
     fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_selection(cx);
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.selected_entry_idx = None;
+        self.selected_entry_indices.clear();
+        self.selection_anchor = None;
+        self._commit_diff_task = None;
+        self._selected_commit_message_task = None;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self._selected_commit_branches_task = None;
+        self.selected_commit_branches = None;
+        self.selected_commit_message = None;
         self.changed_files_expanded_dirs.clear();
         cx.emit(ItemEvent::Edit);
         cx.notify();
@@ -2258,6 +2947,7 @@ impl GitGraph {
         };
 
         self.search_state.matches.clear();
+        self.search_state.unfiltered_matches.clear();
         self.search_state.selected_index = None;
         self.search_state.editor.update(cx, |editor, _cx| {
             editor.set_text_style_refinement(Default::default());
@@ -2291,19 +2981,22 @@ impl GitGraph {
                 }
 
                 this.update(cx, |this, cx| {
+                    this.search_state.unfiltered_matches.extend(pending_oids);
+                    this.refresh_visible_search_matches();
                     if this.search_state.selected_index.is_none() {
-                        this.search_state.selected_index = Some(0);
-                        this.select_commit_by_sha(first_oid, cx);
+                        if let Some(&oid) = this.search_state.matches.first() {
+                            this.search_state.selected_index = Some(0);
+                            this.select_commit_by_sha(oid, cx);
+                        }
                     }
 
-                    this.search_state.matches.extend(pending_oids);
                     cx.notify();
                 })
                 .ok();
             }
 
             this.update(cx, |this, cx| {
-                if this.search_state.matches.is_empty() {
+                if this.search_state.unfiltered_matches.is_empty() {
                     this.search_state.editor.update(cx, |editor, cx| {
                         editor.set_text_style_refinement(TextStyleRefinement {
                             color: Some(Color::Error.color(cx)),
@@ -2319,9 +3012,29 @@ impl GitGraph {
         cx.emit(ItemEvent::Edit);
     }
 
+    fn refresh_visible_search_matches(&mut self) {
+        let selected_oid = self
+            .search_state
+            .selected_index
+            .and_then(|index| self.search_state.matches.get_index(index))
+            .copied();
+        self.search_state.matches = self
+            .search_state
+            .unfiltered_matches
+            .iter()
+            .filter(|oid| {
+                self.unfiltered_graph.is_none() || self.graph_data.commit_index.contains_key(*oid)
+            })
+            .copied()
+            .collect();
+        self.search_state.selected_index =
+            selected_oid.and_then(|oid| self.search_state.matches.get_index_of(&oid));
+    }
+
     fn confirm_search(&mut self, _: &menu::Confirm, _window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.search_state.editor.read(cx).text(cx).into();
-        self.search(query, cx);
+        let query = self.search_state.editor.read(cx).text(cx);
+        self.search(query.trim().to_owned().into(), cx);
+        cx.stop_propagation();
     }
 
     fn activate_search_editor_if_focused(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2363,16 +3076,79 @@ impl GitGraph {
         scroll_strategy: ScrollStrategy,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_entry_idx == Some(idx) || idx >= self.graph_data.commits.len() {
-            debug_assert!(
-                idx < self.graph_data.commits.len(),
-                "attempted to select out of bounds index: {idx}, commits.len: {}",
-                self.graph_data.commits.len()
-            );
+        self.select_entry_with_modifiers(idx, scroll_strategy, gpui::Modifiers::default(), cx);
+    }
+
+    fn selected_commit_range(&self) -> Option<(Oid, Oid)> {
+        let newest = *self.selected_entry_indices.first()?;
+        let oldest = *self.selected_entry_indices.last()?;
+        if newest == oldest {
+            return None;
+        }
+        Some((
+            self.graph_data.commits.get(oldest)?.data.sha,
+            self.graph_data.commits.get(newest)?.data.sha,
+        ))
+    }
+
+    fn select_entry_with_modifiers(
+        &mut self,
+        idx: usize,
+        scroll_strategy: ScrollStrategy,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.graph_data.commits.len() {
             return;
         }
 
+        let idx = if modifiers.shift {
+            let anchor = *self.selection_anchor.get_or_insert(idx);
+            self.selected_entry_indices = (anchor.min(idx)..=anchor.max(idx)).collect();
+            idx
+        } else if modifiers.control || modifiers.platform {
+            if self.selected_entry_indices.insert(idx) {
+                self.selection_anchor = Some(idx);
+                idx
+            } else {
+                self.selected_entry_indices.remove(&idx);
+                let Some(remaining) = self
+                    .selected_entry_indices
+                    .range(idx..)
+                    .next()
+                    .or_else(|| self.selected_entry_indices.last())
+                    .copied()
+                else {
+                    self.clear_selection(cx);
+                    return;
+                };
+                if self.selection_anchor == Some(idx) {
+                    self.selection_anchor = Some(remaining);
+                }
+                remaining
+            }
+        } else {
+            if self.selected_entry_idx == Some(idx) && self.selected_entry_indices.len() == 1 {
+                self.selection_anchor = Some(idx);
+                return;
+            }
+            self.selected_entry_indices.clear();
+            self.selected_entry_indices.insert(idx);
+            self.selection_anchor = Some(idx);
+            idx
+        };
+
         self.selected_entry_idx = Some(idx);
+        self.load_selection_details(idx, scroll_strategy, cx);
+    }
+
+    fn load_selection_details(
+        &mut self,
+        idx: usize,
+        scroll_strategy: ScrollStrategy,
+        cx: &mut Context<Self>,
+    ) {
+        self._commit_diff_task = None;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
         self.changed_files_expanded_dirs.clear();
@@ -2392,17 +3168,32 @@ impl GitGraph {
         };
 
         let commit_message_handle = commit.data.sha;
-        let diff_handle = commit.data.sha.to_string();
+        let (base, diff_handle) = self
+            .selected_commit_range()
+            .map_or((None, commit_message_handle), |(base, head)| {
+                (Some(base), head)
+            });
 
         self.load_selected_commit_message(cx, &commit_message_handle, &repository);
+        self.load_selected_commit_branches(commit_message_handle, &repository, cx);
 
-        let diff_task =
-            repository.update(cx, |repo, cx| repo.load_commit_diff(diff_handle, false, cx));
+        let diff_task = repository.read(cx).load_commit_diff_with_base(
+            diff_handle.to_string(),
+            base,
+            false,
+            cx,
+        );
 
+        let workspace = self.workspace.clone();
         self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(diff) = diff_task.await {
+            if let Some(diff) = diff_task.await.notify_workspace_async_err(workspace, cx) {
+                let (diff, stats) = cx
+                    .background_spawn(async move {
+                        let stats = compute_diff_stats(&diff);
+                        (diff, stats)
+                    })
+                    .await;
                 this.update(cx, |this, cx| {
-                    let stats = compute_diff_stats(&diff);
                     this.selected_commit_diff = Some(diff);
                     this.selected_commit_diff_stats = Some(stats);
                     cx.notify();
@@ -2413,6 +3204,42 @@ impl GitGraph {
 
         cx.emit(ItemEvent::Edit);
         cx.notify();
+    }
+
+    fn load_selected_commit_branches(
+        &mut self,
+        sha: Oid,
+        repository: &Entity<Repository>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .selected_commit_branches
+            .as_ref()
+            .is_some_and(|branches| branches.sha == sha)
+        {
+            return;
+        }
+        self._selected_commit_branches_task = None;
+        self.selected_commit_branches = Some(SelectedCommitBranches {
+            sha,
+            references: None,
+            expanded: false,
+        });
+        let task = repository.read(cx).branches_containing_commit(sha, cx);
+        self._selected_commit_branches_task = Some(cx.spawn(async move |this, cx| {
+            let references = task
+                .await
+                .map_err(|error| SharedString::from(error.to_string()));
+            this.update(cx, |this, cx| {
+                if let Some(branches) = this.selected_commit_branches.as_mut()
+                    && branches.sha == sha
+                {
+                    branches.references = Some(references);
+                    cx.notify();
+                }
+            })
+            .log_err();
+        }));
     }
 
     fn load_selected_commit_message(
@@ -2430,6 +3257,7 @@ impl GitGraph {
         }
 
         self._selected_commit_message_task = None;
+        self.selected_commit_message = None;
         match repository.update(cx, |repo, cx| {
             repo.fetch_commit_data(*sha, true, cx).clone()
         }) {
@@ -2479,8 +3307,26 @@ impl GitGraph {
         cx.notify();
     }
 
+    fn select_adjacent_filtered_commit(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let count = self.graph_data.commits.len();
+        if count == 0 || !self.commit_filters.has_text_filter() {
+            return;
+        }
+
+        let index = if forward {
+            self.selected_entry_idx
+                .map_or(0, |index| (index + 1) % count)
+        } else {
+            self.selected_entry_idx
+                .and_then(|index| index.checked_sub(1))
+                .unwrap_or(count - 1)
+        };
+        self.select_entry(index, ScrollStrategy::Center, cx);
+    }
+
     fn select_previous_match(&mut self, cx: &mut Context<Self>) {
         if self.search_state.matches.is_empty() {
+            self.select_adjacent_filtered_commit(false, cx);
             return;
         }
 
@@ -2502,6 +3348,7 @@ impl GitGraph {
 
     fn select_next_match(&mut self, cx: &mut Context<Self>) {
         if self.search_state.matches.is_empty() {
+            self.select_adjacent_filtered_commit(true, cx);
             return;
         }
 
@@ -2532,32 +3379,18 @@ impl GitGraph {
                 .contains_key(&repo_id)
         {
             self.repo_id = repo_id;
+            self.commit_filters.me_email = None;
             self.invalidate_state(cx);
         }
     }
 
     pub fn select_commit_by_sha(&mut self, sha: impl TryInto<Oid>, cx: &mut Context<Self>) {
-        fn inner(this: &mut GitGraph, oid: Oid, cx: &mut Context<GitGraph>) {
-            let Some(selected_repository) = this.get_repository(cx) else {
-                return;
-            };
-
-            let Some(index) = selected_repository
-                .read(cx)
-                .get_graph_data(this.log_source.clone(), this.log_order)
-                .and_then(|data| data.commit_oid_to_index.get(&oid))
-                .copied()
-            else {
-                this.pending_select_sha = Some(oid);
-                return;
-            };
-
-            this.pending_select_sha = None;
-            this.select_entry(index, ScrollStrategy::Center, cx);
-        }
-
-        if let Ok(oid) = sha.try_into() {
-            inner(self, oid, cx);
+        let Ok(oid) = sha.try_into() else { return };
+        if let Some(&index) = self.graph_data.commit_index.get(&oid) {
+            self.pending_select_sha = None;
+            self.select_entry(index, ScrollStrategy::Center, cx);
+        } else {
+            self.pending_select_sha = Some(oid);
         }
     }
 
@@ -2566,12 +3399,27 @@ impl GitGraph {
             return;
         };
 
-        self.open_commit_view(selected_entry_index, window, cx);
+        self.open_commit_view_with_range(
+            selected_entry_index,
+            self.selected_commit_range(),
+            window,
+            cx,
+        );
     }
 
     fn open_commit_view(
         &mut self,
         entry_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_commit_view_with_range(entry_index, None, window, cx);
+    }
+
+    fn open_commit_view_with_range(
+        &mut self,
+        entry_index: usize,
+        range: Option<(Oid, Oid)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2583,7 +3431,11 @@ impl GitGraph {
             return;
         };
 
+        let (base, head) = range.map_or((None, commit_entry.data.sha), |(base, head)| {
+            (Some(base), head)
+        });
         let commit_view_options = CommitViewOptions {
+            base,
             reveal_file: match &self.log_source {
                 LogSource::Path(path) => Some(path.clone()),
                 _ => None,
@@ -2592,7 +3444,7 @@ impl GitGraph {
         };
 
         CommitView::open(
-            commit_entry.data.sha.to_string(),
+            head.to_string(),
             repository.downgrade(),
             self.workspace.clone(),
             commit_view_options,
@@ -2882,15 +3734,159 @@ impl GitGraph {
         self.set_context_menu(context_menu, position, None, window, cx);
     }
 
-    fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let color = cx.theme().colors();
+    fn render_filter_menu(
+        &self,
+        choices: CommitFilterChoices,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let (id, label, count) = match choices {
+            CommitFilterChoices::Refs => (
+                "git-graph-refs",
+                "Branches & Tags",
+                self.commit_filters.ref_count(),
+            ),
+            CommitFilterChoices::Authors => (
+                "git-graph-authors",
+                "Authors",
+                self.commit_filters.author_count(),
+            ),
+        };
+        let button_label = if count == 0 {
+            label.to_owned()
+        } else {
+            format!("{label} ({count})")
+        };
+        let graph = cx.weak_entity();
+        let menu = PopoverMenu::new(id)
+            .trigger(
+                Button::new(id, button_label)
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small)),
+            )
+            .menu(move |window, cx| {
+                let graph = graph.upgrade()?;
+                let view = graph.read(cx);
+                let picker = view.filter_picker(choices, graph.downgrade());
+                let identity = match choices {
+                    CommitFilterChoices::Refs => None,
+                    CommitFilterChoices::Authors => view.get_repository(cx).map(|repository| {
+                        let path = repository.read(cx).work_directory_abs_path.clone();
+                        view.git_store.read(cx).git_config(
+                            path,
+                            vec!["--get".into(), "user.email".into()],
+                            cx,
+                        )
+                    }),
+                };
+                let picker = cx.new(|cx| {
+                    Picker::uniform_list(picker, window, cx)
+                        .initial_width(rems(26.))
+                        .max_height(rems(22.))
+                        .show_scrollbar(true)
+                        .reopenable(false, cx)
+                        .popover()
+                });
+                if let Some(identity) = identity {
+                    picker.update(cx, |picker, cx| {
+                        picker.delegate.identity = FilterIdentity::Loading;
+                        cx.spawn(async move |picker, cx| {
+                            let identity = match identity.await {
+                                Ok(email) if !email.trim().is_empty() => {
+                                    FilterIdentity::Available(email.trim().into())
+                                }
+                                _ => FilterIdentity::Unavailable,
+                            };
+                            if let Some(picker) = picker.upgrade() {
+                                picker.update(cx, |picker, cx| {
+                                    picker.delegate.identity = identity;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    });
+                }
+                Some(picker)
+            });
+        div().debug_selector(|| id.into()).child(menu)
+    }
+
+    fn filter_picker(
+        &self,
+        choices: CommitFilterChoices,
+        graph: WeakEntity<GitGraph>,
+    ) -> CommitFilterPicker {
+        let commits = &self.unfiltered_graph().commits;
+        let options = match choices {
+            CommitFilterChoices::Refs => {
+                let refs = commits
+                    .iter()
+                    .flat_map(|entry| CommitFilters::ref_names(&entry.data))
+                    .map(SharedString::from)
+                    .chain(self.commit_filters.refs.iter().cloned())
+                    .collect::<BTreeSet<_>>();
+                std::iter::once(CommitFilterOption::new(CommitFilterValue::Head, "HEAD"))
+                    .chain(refs.into_iter().map(|name| {
+                        CommitFilterOption::new(CommitFilterValue::Ref(name.clone()), name)
+                    }))
+                    .collect()
+            }
+            CommitFilterChoices::Authors => {
+                let authors = commits
+                    .iter()
+                    .map(|entry| FilterAuthor::from(entry.data.as_ref()))
+                    .filter(|author| !author.name.is_empty() || !author.email.is_empty())
+                    .chain(self.commit_filters.authors.iter().cloned())
+                    .collect::<BTreeSet<_>>();
+                std::iter::once(CommitFilterOption::new(CommitFilterValue::Me, "me"))
+                    .chain(authors.into_iter().map(|author| {
+                        let label = if author.email.is_empty() {
+                            author.name.clone()
+                        } else if author.name.is_empty() {
+                            author.email.clone()
+                        } else {
+                            format!("{} <{}>", author.name, author.email).into()
+                        };
+                        CommitFilterOption::new(CommitFilterValue::Author(author), label)
+                    }))
+                    .collect()
+            }
+        };
+        let mut picker = CommitFilterPicker {
+            graph,
+            repo_id: self.repo_id,
+            choices,
+            options,
+            matches: Vec::new(),
+            selected_index: 0,
+            identity: FilterIdentity::Unavailable,
+        };
+        picker.filter_options("");
+        picker
+    }
+
+    fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let border = colors.border_variant;
+        let background = colors.toolbar_background;
         let query_focus_handle = self
             .search_state
             .editor
             .focus_handle(cx)
             .tab_index(1)
             .tab_stop(true);
-
+        let hash_focus_handle = self
+            .hash_filter_editor
+            .focus_handle(cx)
+            .tab_index(1)
+            .tab_stop(true);
+        let can_navigate_matches = !self.search_state.matches.is_empty()
+            || (self.commit_filters.has_text_filter() && !self.graph_data.commits.is_empty());
+        let total = self.unfiltered_graph().commits.len();
+        let count = if self.commit_filters.is_active() {
+            format!("{} of {total} commits", self.graph_data.commits.len())
+        } else {
+            format!("{total} {}", if total == 1 { "commit" } else { "commits" })
+        };
         h_flex()
             .key_context("GitGraphSearchBar")
             .tab_index(1)
@@ -2900,19 +3896,21 @@ impl GitGraph {
             .p_1p5()
             .gap_1p5()
             .border_b_1()
-            .border_color(color.border_variant)
+            .border_color(border)
+            .child(self.render_filter_menu(CommitFilterChoices::Refs, cx))
+            .child(self.render_filter_menu(CommitFilterChoices::Authors, cx))
             .child(
                 h_flex()
-                    .h_8()
+                    .h_7()
                     .flex_1()
                     .min_w_0()
                     .px_1p5()
                     .gap_1()
                     .track_focus(&query_focus_handle)
                     .border_1()
-                    .border_color(color.border_variant)
+                    .border_color(border)
                     .rounded_md()
-                    .bg(color.toolbar_background)
+                    .bg(background)
                     .on_action(cx.listener(Self::confirm_search))
                     .child(self.search_state.editor.clone())
                     .child({
@@ -2941,7 +3939,20 @@ impl GitGraph {
             )
             .child(
                 h_flex()
-                    .min_w_64()
+                    .h_7()
+                    .w_32()
+                    .min_w_0()
+                    .px_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(background)
+                    .track_focus(&hash_focus_handle)
+                    .on_action(|_: &menu::Confirm, _, cx| cx.stop_propagation())
+                    .child(self.hash_filter_editor.clone()),
+            )
+            .child(
+                h_flex()
                     .gap_1()
                     .child({
                         let focus_handle = self.focus_handle.clone();
@@ -2957,7 +3968,7 @@ impl GitGraph {
                                 )
                             })
                             .map(|this| {
-                                if self.search_state.matches.is_empty() {
+                                if !can_navigate_matches {
                                     this.disabled(true)
                                 } else {
                                     this.disabled(false).on_click(cx.listener(|this, _, _, cx| {
@@ -2980,7 +3991,7 @@ impl GitGraph {
                                 )
                             })
                             .map(|this| {
-                                if self.search_state.matches.is_empty() {
+                                if !can_navigate_matches {
                                     this.disabled(true)
                                 } else {
                                     this.disabled(false).on_click(cx.listener(|this, _, _, cx| {
@@ -2989,40 +4000,40 @@ impl GitGraph {
                                 }
                             })
                     })
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                Label::new(format!(
-                                    "{}/{}",
-                                    self.search_state
-                                        .selected_index
-                                        .map(|index| index + 1)
-                                        .unwrap_or(0),
-                                    self.search_state.matches.len()
-                                ))
-                                .size(LabelSize::Small)
-                                .when(self.search_state.matches.is_empty(), |this| {
-                                    this.color(Color::Disabled)
-                                }),
+                    .when(
+                        matches!(
+                            &self.search_state.state,
+                            QueryState::Confirmed((_, task)) if !task.is_ready()
+                        ),
+                        |this| {
+                            this.child(
+                                Icon::new(IconName::ArrowCircle)
+                                    .color(Color::Accent)
+                                    .size(IconSize::Small)
+                                    .with_rotate_animation(2)
+                                    .into_any_element(),
                             )
-                            .when(
-                                matches!(
-                                    &self.search_state.state,
-                                    QueryState::Confirmed((_, task)) if !task.is_ready()
-                                ),
-                                |this| {
-                                    this.child(
-                                        Icon::new(IconName::ArrowCircle)
-                                            .color(Color::Accent)
-                                            .size(IconSize::Small)
-                                            .with_rotate_animation(2)
-                                            .into_any_element(),
-                                    )
-                                },
-                            ),
+                        },
                     ),
             )
+            .child(
+                Button::new("git-graph-clear-filters", "Clear filters")
+                    .disabled(!self.commit_filters.is_active())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.commit_filters = CommitFilters {
+                            message_case_sensitive: this.search_state.case_sensitive,
+                            ..Default::default()
+                        };
+                        this.search_state
+                            .editor
+                            .update(cx, |editor, cx| editor.set_text("", window, cx));
+                        this.hash_filter_editor
+                            .update(cx, |editor, cx| editor.set_text("", window, cx));
+                        this.search("".into(), cx);
+                        this.on_filters_changed(cx);
+                    })),
+            )
+            .child(Label::new(count).size(LabelSize::Small).color(Color::Muted))
     }
 
     fn render_loading_spinner(&self, cx: &App) -> AnyElement {
@@ -3058,7 +4069,6 @@ impl GitGraph {
         });
 
         let full_sha: SharedString = commit_entry.data.sha.to_string().into();
-        let short_sha: SharedString = full_sha.chars().take(7).collect::<String>().into();
         let ref_names = commit_entry.data.ref_names.clone();
 
         let head_branch_name: Option<SharedString> = repository
@@ -3086,6 +4096,12 @@ impl GitGraph {
         let date_string = commit_timestamp
             .map(|timestamp| format_timestamp(timestamp, GitDateStyle::Absolute, cx))
             .unwrap_or_default();
+        let exact_timestamp = commit_timestamp
+            .and_then(|timestamp| OffsetDateTime::from_unix_timestamp(timestamp).ok())
+            .and_then(|date| {
+                date.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            });
 
         let remote = repository.update(cx, |repo, cx| {
             let remote_url = repo.default_remote_url()?;
@@ -3164,273 +4180,35 @@ impl GitGraph {
             }));
 
         v_flex()
+            .id("git-graph-commit-detail-panel")
+            .overflow_hidden()
             .min_w(px(300.))
             .h_full()
             .bg(cx.theme().colors().editor_background)
             .flex_basis(DefiniteLength::Fraction(
                 self.commit_details_split_state.read(cx).right_ratio(),
             ))
-            .child(
-                v_flex()
-                    .relative()
-                    .w_full()
-                    .p_2()
-                    .gap_2()
-                    .child(
-                        div().absolute().top_2().right_2().child(
-                            IconButton::new("close-detail", IconName::Close)
-                                .tooltip({
-                                    let focus_handle = self.focus_handle.clone();
-                                    move |_window, cx: &mut App| {
-                                        Tooltip::for_action_in(
-                                            "Close Details Panel",
-                                            &Cancel,
-                                            &focus_handle,
-                                            cx,
-                                        )
-                                    }
-                                })
-                                .icon_size(IconSize::Small)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_entry_idx = None;
-                                    this.selected_commit_diff = None;
-                                    this.selected_commit_diff_stats = None;
-                                    this.selected_commit_message = None;
-                                    this._selected_commit_message_task = None;
-                                    this.changed_files_expanded_dirs.clear();
-                                    this._commit_diff_task = None;
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(
-                        div().absolute().top_2().left_2().child(
-                            Disclosure::new(
-                                "toggle-commit-metadata",
-                                !self.commit_details_metadata_collapsed,
-                            )
-                            .tooltip({
-                                let label = if self.commit_details_metadata_collapsed {
-                                    "Show Commit Details"
-                                } else {
-                                    "Hide Commit Details"
-                                };
-                                move |_window, cx: &mut App| Tooltip::simple(label, cx)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.commit_details_metadata_collapsed =
-                                    !this.commit_details_metadata_collapsed;
-                                cx.notify();
-                            })),
-                        ),
-                    )
-                    .map(|this| {
-                        if self.commit_details_metadata_collapsed {
-                            return this.child(
-                                h_flex()
-                                    .w_full()
-                                    .px_6()
-                                    .gap_1()
-                                    .justify_center()
-                                    .overflow_hidden()
-                                    .child(
-                                        Label::new(author_name).size(LabelSize::Small).truncate(),
-                                    )
-                                    .child(
-                                        Label::new(short_sha)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
-                                    ),
-                            );
-                        }
-                        this.child(
-                            v_flex()
-                                .py_1()
-                                .w_full()
-                                .items_center()
-                                .child(avatar)
-                                .child(Label::new(author_name).mt_1p5())
-                                .child(
-                                    Label::new(date_string)
-                                        .color(Color::Muted)
-                                        .size(LabelSize::Small),
-                                ),
-                        )
-                        .children((!ref_names.is_empty()).then(|| {
-                            h_flex().gap_1().flex_wrap().justify_center().children(
-                                ref_names.iter().map(|name| {
-                                    let is_head =
-                                        Self::is_head_ref(name.as_ref(), &head_branch_name);
-                                    self.render_ref_chip(
-                                        name.clone(),
-                                        accent_color,
-                                        is_head,
-                                        selected_idx,
-                                        cx.theme().colors().editor_background,
-                                        cx,
-                                    )
-                                }),
-                            )
-                        }))
-                        .child(
-                            v_flex()
-                                .ml_neg_1()
-                                .gap_1p5()
-                                .when(!author_email.is_empty(), |this| {
-                                    let copied_state: Entity<CopiedState> = window.use_keyed_state(
-                                        "author-email-copy",
-                                        cx,
-                                        CopiedState::new,
-                                    );
-                                    let is_copied = copied_state.read(cx).is_copied();
-
-                                    let (icon, icon_color, tooltip_label) = if is_copied {
-                                        (IconName::Check, Color::Success, "Email Copied!")
-                                    } else {
-                                        (IconName::Envelope, Color::Muted, "Copy Email")
-                                    };
-
-                                    let copy_email = author_email.clone();
-                                    let author_email_for_tooltip = author_email.clone();
-
-                                    this.child(
-                                        Button::new("author-email-copy", author_email.clone())
-                                            .start_icon(
-                                                Icon::new(icon)
-                                                    .size(IconSize::Small)
-                                                    .color(icon_color),
-                                            )
-                                            .label_size(LabelSize::Small)
-                                            .truncate(true)
-                                            .color(Color::Muted)
-                                            .tooltip(move |_, cx| {
-                                                Tooltip::with_meta(
-                                                    tooltip_label,
-                                                    None,
-                                                    author_email_for_tooltip.clone(),
-                                                    cx,
-                                                )
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                copied_state.update(cx, |state, _cx| {
-                                                    state.mark_copied();
-                                                });
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_email.to_string(),
-                                                ));
-                                                let state_id = copied_state.entity_id();
-                                                cx.spawn(async move |cx| {
-                                                    cx.background_executor()
-                                                        .timer(COPIED_STATE_DURATION)
-                                                        .await;
-                                                    cx.update(|cx| {
-                                                        cx.notify(state_id);
-                                                    })
-                                                })
-                                                .detach();
-                                            }),
-                                    )
-                                })
-                                .child({
-                                    let copy_sha = full_sha.clone();
-                                    let copied_state: Entity<CopiedState> =
-                                        window.use_keyed_state("sha-copy", cx, CopiedState::new);
-                                    let is_copied = copied_state.read(cx).is_copied();
-
-                                    let (icon, icon_color, tooltip_label) = if is_copied {
-                                        (IconName::Check, Color::Success, "Commit SHA Copied!")
-                                    } else {
-                                        (IconName::Hash, Color::Muted, "Copy Commit SHA")
-                                    };
-
-                                    Button::new("sha-button", &full_sha)
-                                        .start_icon(
-                                            Icon::new(icon).size(IconSize::Small).color(icon_color),
-                                        )
-                                        .label_size(LabelSize::Small)
-                                        .truncate(true)
-                                        .color(Color::Muted)
-                                        .tooltip({
-                                            let full_sha = full_sha.clone();
-                                            move |_, cx| {
-                                                Tooltip::with_meta(
-                                                    tooltip_label,
-                                                    None,
-                                                    full_sha.clone(),
-                                                    cx,
-                                                )
-                                            }
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            copied_state.update(cx, |state, _cx| {
-                                                state.mark_copied();
-                                            });
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_sha.to_string(),
-                                            ));
-                                            let state_id = copied_state.entity_id();
-                                            cx.spawn(async move |cx| {
-                                                cx.background_executor()
-                                                    .timer(COPIED_STATE_DURATION)
-                                                    .await;
-                                                cx.update(|cx| {
-                                                    cx.notify(state_id);
-                                                })
-                                            })
-                                            .detach();
-                                        })
-                                })
-                                .when_some(remote.clone(), |this, remote| {
-                                    let provider_name = remote.host.name();
-                                    let icon =
-                                        ui::git_hosting_provider_icon(provider_name.as_str());
-                                    let parsed_remote = ParsedGitRemote {
-                                        owner: remote.owner.as_ref().into(),
-                                        repo: remote.repo.as_ref().into(),
-                                    };
-                                    let params = BuildCommitPermalinkParams {
-                                        sha: full_sha.as_ref(),
-                                    };
-                                    let url = remote
-                                        .host
-                                        .build_commit_permalink(&parsed_remote, params)
-                                        .to_string();
-
-                                    this.child(
-                                        Button::new(
-                                            "view-on-provider",
-                                            format!("View on {}", provider_name),
-                                        )
-                                        .tooltip({
-                                            move |_window, cx: &mut App| {
-                                                Tooltip::simple("Open In Browser", cx)
-                                            }
-                                        })
-                                        .start_icon(
-                                            Icon::new(icon)
-                                                .size(IconSize::Small)
-                                                .color(Color::Muted),
-                                        )
-                                        .label_size(LabelSize::Small)
-                                        .truncate(true)
-                                        .color(Color::Muted)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                cx.open_url(&url);
-                                            },
-                                        ),
-                                    )
-                                }),
-                        )
-                    }),
-            )
-            .child(Divider::horizontal())
-            .child(self.render_commit_message(window, cx))
-            .child(Divider::horizontal())
+            .on_drag_move::<DraggedCommitDetailsSplit>(cx.listener(
+                |this, event: &DragMoveEvent<DraggedCommitDetailsSplit>, _, cx| {
+                    let height = event.bounds.size.height;
+                    let maximum_files_height =
+                        height - px(COMMIT_DETAILS_MIN_HEIGHT + COMMIT_DETAILS_SPLITTER_HEIGHT);
+                    if maximum_files_height > px(0.) {
+                        let minimum_files_height =
+                            px(COMMIT_FILES_MIN_HEIGHT).min(maximum_files_height / 2.);
+                        let offset = event.event.position.y - event.bounds.top();
+                        this.commit_files_ratio =
+                            offset.clamp(minimum_files_height, maximum_files_height) / height;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop::<DraggedCommitDetailsSplit>(|_, _, _| {})
             .child(
                 v_flex()
                     .min_w_0()
-                    .flex_1()
+                    .min_h_0()
+                    .flex_basis(DefiniteLength::Fraction(self.commit_files_ratio))
                     .overflow_hidden()
                     .child(
                         h_flex()
@@ -3459,11 +4237,33 @@ impl GitGraph {
                                     .child(Divider::vertical())
                                     .child(view_toggle),
                             )
-                            .child(DiffStat::new(
-                                "commit-diff-stat",
-                                total_lines_added,
-                                total_lines_removed,
-                            )),
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(DiffStat::new(
+                                        "commit-diff-stat",
+                                        total_lines_added,
+                                        total_lines_removed,
+                                    ))
+                                    .child(
+                                        IconButton::new("close-detail", IconName::Close)
+                                            .tooltip({
+                                                let focus_handle = self.focus_handle.clone();
+                                                move |_window, cx: &mut App| {
+                                                    Tooltip::for_action_in(
+                                                        "Close Details Panel",
+                                                        &Cancel,
+                                                        &focus_handle,
+                                                        cx,
+                                                    )
+                                                }
+                                            })
+                                            .icon_size(IconSize::Small)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.cancel(&Cancel, window, cx);
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -3478,7 +4278,10 @@ impl GitGraph {
                                 } else {
                                     flat_entries.len()
                                 };
-                                let commit_sha = full_sha.clone();
+                                let (base, commit_sha) = self.selected_commit_range().map_or_else(
+                                    || (None, full_sha.clone()),
+                                    |(base, head)| (Some(base), head.to_string().into()),
+                                );
                                 let repository = repository.downgrade();
                                 let workspace = self.workspace.clone();
                                 let git_graph = cx.weak_entity();
@@ -3501,6 +4304,7 @@ impl GitGraph {
                                                                 entry.depth,
                                                                 None,
                                                                 commit_sha.clone(),
+                                                                base,
                                                                 repository.clone(),
                                                                 workspace.clone(),
                                                                 cx,
@@ -3517,6 +4321,7 @@ impl GitGraph {
                                                         0,
                                                         directory_label,
                                                         commit_sha.clone(),
+                                                        base,
                                                         repository.clone(),
                                                         workspace.clone(),
                                                         cx,
@@ -3559,27 +4364,253 @@ impl GitGraph {
                             .vertical_scrollbar_for(&self.changed_files_scroll_handle, window, cx),
                     ),
             )
-            .child(Divider::horizontal())
-            .child(
-                h_flex().p_1p5().w_full().child(
-                    Button::new("view-commit", "View Commit")
-                        .full_width()
-                        .start_icon(
-                            Icon::new(IconName::GitCommit)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .style(ButtonStyle::OutlinedGhost)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_selected_commit_view(window, cx);
-                        })),
-                ),
-            )
+            .child(self.render_commit_details_resize_handle(cx))
+            .child({
+                let scroll_handle = self
+                    .selected_commit_message
+                    .as_ref()
+                    .map(|message| &message.scroll_handle);
+                let details = v_flex()
+                    .id("commit-details")
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .overflow_y_scroll()
+                    .when_some(scroll_handle, |this, scroll_handle| {
+                        this.track_scroll(scroll_handle)
+                    })
+                    .child(self.render_commit_message(window, cx))
+                    .child(Divider::horizontal())
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .flex_shrink_0()
+                            .p_2()
+                            .gap_2()
+                            .child(
+                                h_flex().gap_2().w_full().child(avatar).child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .child(Label::new(author_name).truncate())
+                                        .child(
+                                            div()
+                                                .id("commit-timestamp")
+                                                .child(
+                                                    Label::new(date_string)
+                                                        .color(Color::Muted)
+                                                        .size(LabelSize::Small),
+                                                )
+                                                .when_some(exact_timestamp, |this, timestamp| {
+                                                    this.tooltip(move |_, cx| {
+                                                        Tooltip::simple(timestamp.clone(), cx)
+                                                    })
+                                                }),
+                                        ),
+                                ),
+                            )
+                            .children((!ref_names.is_empty()).then(|| {
+                                h_flex().gap_1().flex_wrap().children(ref_names.iter().map(
+                                    |name| {
+                                        let is_head =
+                                            Self::is_head_ref(name.as_ref(), &head_branch_name);
+                                        self.render_ref_chip(
+                                            name.clone(),
+                                            accent_color,
+                                            is_head,
+                                            selected_idx,
+                                            cx.theme().colors().editor_background,
+                                            cx,
+                                        )
+                                    },
+                                ))
+                            }))
+                            .child(
+                                v_flex()
+                                    .ml_neg_1()
+                                    .gap_1p5()
+                                    .when(!author_email.is_empty(), |this| {
+                                        let copied_state: Entity<CopiedState> = window
+                                            .use_keyed_state(
+                                                "author-email-copy",
+                                                cx,
+                                                CopiedState::new,
+                                            );
+                                        let is_copied = copied_state.read(cx).is_copied();
+
+                                        let (icon, icon_color, tooltip_label) = if is_copied {
+                                            (IconName::Check, Color::Success, "Email Copied!")
+                                        } else {
+                                            (IconName::Envelope, Color::Muted, "Copy Email")
+                                        };
+
+                                        let copy_email = author_email.clone();
+                                        let author_email_for_tooltip = author_email.clone();
+
+                                        this.child(
+                                            Button::new("author-email-copy", author_email.clone())
+                                                .start_icon(
+                                                    Icon::new(icon)
+                                                        .size(IconSize::Small)
+                                                        .color(icon_color),
+                                                )
+                                                .label_size(LabelSize::Small)
+                                                .truncate(true)
+                                                .color(Color::Muted)
+                                                .tooltip(move |_, cx| {
+                                                    Tooltip::with_meta(
+                                                        tooltip_label,
+                                                        None,
+                                                        author_email_for_tooltip.clone(),
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    copied_state.update(cx, |state, _cx| {
+                                                        state.mark_copied();
+                                                    });
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            copy_email.to_string(),
+                                                        ),
+                                                    );
+                                                    let state_id = copied_state.entity_id();
+                                                    cx.spawn(async move |cx| {
+                                                        cx.background_executor()
+                                                            .timer(COPIED_STATE_DURATION)
+                                                            .await;
+                                                        cx.update(|cx| {
+                                                            cx.notify(state_id);
+                                                        })
+                                                    })
+                                                    .detach();
+                                                }),
+                                        )
+                                    })
+                                    .child({
+                                        let copy_sha = full_sha.clone();
+                                        let copied_state: Entity<CopiedState> = window
+                                            .use_keyed_state("sha-copy", cx, CopiedState::new);
+                                        let is_copied = copied_state.read(cx).is_copied();
+
+                                        let (icon, icon_color, tooltip_label) = if is_copied {
+                                            (IconName::Check, Color::Success, "Commit SHA Copied!")
+                                        } else {
+                                            (IconName::Hash, Color::Muted, "Copy Commit SHA")
+                                        };
+
+                                        Button::new("sha-button", &full_sha)
+                                            .start_icon(
+                                                Icon::new(icon)
+                                                    .size(IconSize::Small)
+                                                    .color(icon_color),
+                                            )
+                                            .label_size(LabelSize::Small)
+                                            .color(Color::Muted)
+                                            .tooltip({
+                                                let full_sha = full_sha.clone();
+                                                move |_, cx| {
+                                                    Tooltip::with_meta(
+                                                        tooltip_label,
+                                                        None,
+                                                        full_sha.clone(),
+                                                        cx,
+                                                    )
+                                                }
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                copied_state.update(cx, |state, _cx| {
+                                                    state.mark_copied();
+                                                });
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_sha.to_string(),
+                                                ));
+                                                let state_id = copied_state.entity_id();
+                                                cx.spawn(async move |cx| {
+                                                    cx.background_executor()
+                                                        .timer(COPIED_STATE_DURATION)
+                                                        .await;
+                                                    cx.update(|cx| {
+                                                        cx.notify(state_id);
+                                                    })
+                                                })
+                                                .detach();
+                                            })
+                                    })
+                                    .when_some(remote.clone(), |this, remote| {
+                                        let provider_name = remote.host.name();
+                                        let icon =
+                                            ui::git_hosting_provider_icon(provider_name.as_str());
+                                        let parsed_remote = ParsedGitRemote {
+                                            owner: remote.owner.as_ref().into(),
+                                            repo: remote.repo.as_ref().into(),
+                                        };
+                                        let params = BuildCommitPermalinkParams {
+                                            sha: full_sha.as_ref(),
+                                        };
+                                        let url = remote
+                                            .host
+                                            .build_commit_permalink(&parsed_remote, params)
+                                            .to_string();
+
+                                        this.child(
+                                            Button::new(
+                                                "view-on-provider",
+                                                format!("View on {}", provider_name),
+                                            )
+                                            .tooltip({
+                                                move |_window, cx: &mut App| {
+                                                    Tooltip::simple("Open In Browser", cx)
+                                                }
+                                            })
+                                            .start_icon(
+                                                Icon::new(icon)
+                                                    .size(IconSize::Small)
+                                                    .color(Color::Muted),
+                                            )
+                                            .label_size(LabelSize::Small)
+                                            .truncate(true)
+                                            .color(Color::Muted)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    cx.open_url(&url);
+                                                },
+                                            ),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(self.render_selected_commit_branches(cx))
+                    .child(
+                        h_flex().p_1p5().w_full().flex_shrink_0().child(
+                            Button::new("view-commit", "View Commit")
+                                .full_width()
+                                .start_icon(
+                                    Icon::new(IconName::GitCommit)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .style(ButtonStyle::OutlinedGhost)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_selected_commit_view(window, cx);
+                                })),
+                        ),
+                    );
+                div()
+                    .id("commit-details-container")
+                    .relative()
+                    .min_h(px(COMMIT_DETAILS_MIN_HEIGHT))
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(details)
+                    .when_some(scroll_handle, |this, scroll_handle| {
+                        this.vertical_scrollbar_for(scroll_handle, window, cx)
+                    })
+            })
             .into_any_element()
     }
 
     fn render_graph_canvas(&self, window: &Window, cx: &mut Context<GitGraph>) -> impl IntoElement {
-        let row_height = Self::row_height(window, cx);
+        let row_height = self.row_height(window);
         let visible_row_count = self.visible_row_count(window, cx);
         let table_state = self.table_interaction_state.read(cx);
         let viewport_height = table_state
@@ -3618,7 +4649,7 @@ impl GitGraph {
         let mut lines: BTreeMap<usize, Vec<_>> = BTreeMap::new();
 
         let hovered_entry_idx = self.hovered_entry_idx;
-        let selected_entry_idx = self.selected_entry_idx;
+        let selected_entry_indices = self.selected_entry_indices.clone();
         let context_menu_target_index = self
             .context_menu
             .as_ref()
@@ -3647,7 +4678,7 @@ impl GitGraph {
                     for visible_row_idx in 0..rows.len() {
                         let absolute_row_idx = first_visible_row + visible_row_idx;
                         let is_hovered = hovered_entry_idx == Some(absolute_row_idx);
-                        let is_selected = selected_entry_idx == Some(absolute_row_idx);
+                        let is_selected = selected_entry_indices.contains(&absolute_row_idx);
                         let is_context_menu_target =
                             context_menu_target_index == Some(absolute_row_idx);
 
@@ -3694,7 +4725,7 @@ impl GitGraph {
 
                         // Match the node halo to the row's effective background so
                         // the ring blends seamlessly on hovered/selected rows.
-                        let node_background = if selected_entry_idx == Some(absolute_row_idx)
+                        let node_background = if selected_entry_indices.contains(&absolute_row_idx)
                             || context_menu_target_index == Some(absolute_row_idx)
                         {
                             background.blend(selected_bg)
@@ -3888,7 +4919,7 @@ impl GitGraph {
         window: &Window,
         cx: &mut Context<GitGraph>,
     ) -> impl IntoElement {
-        let row_height = Self::row_height(window, cx);
+        let row_height = self.row_height(window);
         let visible_row_count = self.visible_row_count(window, cx);
         let table_state = self.table_interaction_state.read(cx);
         let viewport_height = table_state
@@ -3926,7 +4957,7 @@ impl GitGraph {
         // band painted behind the labels in the gutter lines up with the rest of
         // the row.
         let hovered_entry_idx = self.hovered_entry_idx;
-        let selected_entry_idx = self.selected_entry_idx;
+        let selected_entry_indices = self.selected_entry_indices.clone();
         let context_menu_entry_idx = self
             .context_menu
             .as_ref()
@@ -3943,7 +4974,7 @@ impl GitGraph {
         // the labels render on top of them.
         let mut elements = Vec::with_capacity(viewport_range.len());
         for absolute_idx in viewport_range.clone() {
-            let is_selected = selected_entry_idx == Some(absolute_idx)
+            let is_selected = selected_entry_indices.contains(&absolute_idx)
                 || context_menu_entry_idx == Some(absolute_idx);
             let is_hovered = hovered_entry_idx == Some(absolute_idx);
             if !is_selected && !is_hovered {
@@ -4071,7 +5102,7 @@ impl GitGraph {
 
         if local_y >= px(0.) && local_y < canvas_bounds.size.height {
             let absolute_y = local_y + scroll_offset_y;
-            let row_height = Self::row_height(window, cx);
+            let row_height = self.row_height(window);
             let absolute_row = (absolute_y / row_height).floor() as usize;
 
             if absolute_row < self.graph_data.commits.len() {
@@ -4117,9 +5148,11 @@ impl GitGraph {
             focus_handle.focus(window, cx);
         }
 
-        self.select_entry(entry_idx, scroll_strategy, cx);
+        let modifiers = event.modifiers();
+        self.select_entry_with_modifiers(entry_idx, scroll_strategy, modifiers, cx);
 
-        if event.click_count() >= 2 {
+        if event.click_count() >= 2 && !modifiers.shift && !modifiers.control && !modifiers.platform
+        {
             self.open_commit_view(entry_idx, window, cx);
         }
     }
@@ -4200,7 +5233,7 @@ impl GitGraph {
             AllCommitCount::FullyLoaded(count) => count,
             AllCommitCount::NotLoaded => self.graph_data.commits.len(),
         };
-        let content_height = Self::row_height(window, cx) * commit_count;
+        let content_height = self.row_height(window) * commit_count;
         let max_vertical_scroll = (viewport_height - content_height).min(px(0.));
 
         let new_y = (current_offset.y + delta.y).clamp(max_vertical_scroll, px(0.));
@@ -4213,9 +5246,9 @@ impl GitGraph {
     }
 
     fn commit_count_and_loading_state(&mut self, cx: &mut Context<Self>) -> (usize, bool) {
-        match self.graph_data.max_commit_count {
-            AllCommitCount::FullyLoaded(count) => (count, false),
-            AllCommitCount::Loading(count) => {
+        match self.unfiltered_graph().max_commit_count {
+            AllCommitCount::FullyLoaded(_) => (self.graph_data.commits.len(), false),
+            AllCommitCount::Loading(_) => {
                 let is_loading = self
                     .get_repository(cx)
                     .map(|repository| {
@@ -4227,10 +5260,10 @@ impl GitGraph {
                     })
                     .unwrap_or(false);
 
-                (count, is_loading)
+                (self.graph_data.commits.len(), is_loading)
             }
             AllCommitCount::NotLoaded => {
-                let (commit_count, is_loading) = if let Some(repository) = self.get_repository(cx) {
+                let is_loading = if let Some(repository) = self.get_repository(cx) {
                     repository.update(cx, |repository, cx| {
                         // Start loading the graph data if we haven't started already
                         let GraphDataResponse {
@@ -4243,14 +5276,15 @@ impl GitGraph {
                             0..usize::MAX,
                             cx,
                         );
-                        self.graph_data.add_commits(commits);
-                        (commits.len(), is_loading)
+                        self.unfiltered_graph_mut().add_commits(commits);
+                        is_loading
                     })
                 } else {
-                    (0, false)
+                    false
                 };
 
-                (commit_count, is_loading)
+                self.refresh_filtered_graph(cx);
+                (self.graph_data.commits.len(), is_loading)
             }
         }
     }
@@ -4289,91 +5323,150 @@ impl GitGraph {
             .into_any_element()
     }
 
+    fn render_selected_commit_branches(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(branches) = &self.selected_commit_branches else {
+            return Empty.into_any_element();
+        };
+        let references = match &branches.references {
+            None => {
+                return div()
+                    .p_2()
+                    .child(Label::new("Loading branches…").color(Color::Muted))
+                    .into_any_element();
+            }
+            Some(Err(error)) => {
+                let error = error.clone();
+                return div()
+                    .id("commit-branch-membership-error")
+                    .p_2()
+                    .child(Label::new("Branch membership unavailable").color(Color::Muted))
+                    .tooltip(move |_, cx| Tooltip::simple(error.clone(), cx))
+                    .into_any_element();
+            }
+            Some(Ok(references)) => references,
+        };
+        if references.is_empty() {
+            return div()
+                .p_2()
+                .child(Label::new("No branches contain this commit").color(Color::Muted))
+                .into_any_element();
+        }
+
+        v_flex()
+            .id("containing-branches")
+            .flex_shrink_0()
+            .p_2()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Disclosure::new("toggle-containing-branches", branches.expanded).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(branches) = this.selected_commit_branches.as_mut() {
+                                    branches.expanded = !branches.expanded;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        Label::new(format!("Containing Branches ({})", references.len()))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+            .when(branches.expanded, |this| {
+                this.children(references.iter().map(|reference| {
+                    let name = reference
+                        .strip_prefix("refs/heads/")
+                        .or_else(|| reference.strip_prefix("refs/remotes/"))
+                        .unwrap_or(reference);
+                    div()
+                        .id(reference.clone())
+                        .pl_5()
+                        .child(
+                            Label::new(name.to_owned())
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        )
+                        .tooltip({
+                            let reference = reference.clone();
+                            move |_, cx| Tooltip::simple(reference.clone(), cx)
+                        })
+                }))
+            })
+            .into_any_element()
+    }
+
+    fn render_commit_details_resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .w_full()
+            .h(px(COMMIT_DETAILS_SPLITTER_HEIGHT))
+            .flex_shrink_0()
+            .bg(cx.theme().colors().border_variant)
+            .child(deferred(
+                div()
+                    .id("commit-details-resize-handle")
+                    .absolute()
+                    .top(px(-RESIZE_HANDLE_WIDTH / 2.))
+                    .w_full()
+                    .h(px(RESIZE_HANDLE_WIDTH))
+                    .cursor_row_resize()
+                    .block_mouse_except_scroll()
+                    .on_drag(DraggedCommitDetailsSplit, |_, _, _, cx| cx.new(|_| Empty)),
+            ))
+    }
+
     fn render_commit_message(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let Some(DetailPanelCommitMessage {
-            message,
-            scroll_handle,
-            ..
-        }) = self.selected_commit_message.as_ref()
-        else {
-            return Empty.into_any_element();
-        };
-
-        let message_style = editor::hover_markdown_style(window, cx);
-        let rem_size = window.rem_size();
-        let line_height = message_style
-            .base_text_style
-            .line_height_in_pixels(rem_size);
-
-        let collapsed = self.commit_details_message_collapsed;
-
         div()
-            // Using grid over flexbox because the structure of this side
-            // panel prvents taffy from calculating a concrete width correctly,
-            // which causes problems with text reflow when using flexbox.
-            // grid, on the other hand, doesn't appear to give taffy the same
-            // problems.
+            .id("commit-message")
             .w_full()
-            .py_2()
-            .pl_2()
-            .grid()
-            .grid_cols(1)
-            .gap_1()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        Disclosure::new("toggle-commit-message", !collapsed)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.commit_details_message_collapsed =
-                                    !this.commit_details_message_collapsed;
-                                cx.notify();
-                            }))
-                            .tooltip({
-                                let label = if !collapsed {
-                                    "Hide Commit Message"
-                                } else {
-                                    "Show Commit Message"
-                                };
-
-                                move |_window, cx: &mut App| Tooltip::simple(label, cx)
-                            }),
-                    )
-                    .child(
-                        Label::new("Message")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-            )
-            .when(!collapsed, |this| {
-                this.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .child(
-                            div()
-                                .id("commit-message")
-                                .text_sm()
-                                .w_full()
-                                .max_h(line_height * 12.)
-                                .overflow_y_scroll()
-                                .track_scroll(scroll_handle)
-                                .child(MarkdownElement::new(message.clone(), message_style)),
-                        )
-                        .vertical_scrollbar_for(scroll_handle, window, cx),
-                )
+            .min_w_0()
+            .flex_shrink_0()
+            .p_2()
+            .text_sm()
+            .when_some(self.selected_commit_message.as_ref(), |this, message| {
+                this.child(MarkdownElement::new(
+                    message.message.clone(),
+                    editor::hover_markdown_style(window, cx),
+                ))
             })
-            .into_any_element()
     }
 }
 
 impl Render for GitGraph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let font_size = self.font_size.unwrap_or_else(|| window.rem_size());
+        let content =
+            window.with_rem_size(Some(font_size), |window| self.render_content(window, cx));
+        ui::utils::WithRemSize::new(font_size)
+            .size_full()
+            .child(content)
+    }
+}
+
+impl GitGraph {
+    fn set_font_size(&mut self, size: Option<Pixels>, cx: &mut Context<Self>) {
+        if self.font_size != size {
+            self.font_size = size;
+            self.table_interaction_state.update(cx, |table, _| {
+                table.scroll_handle.0.borrow_mut().last_item_size = None;
+            });
+            self.changed_files_scroll_handle
+                .0
+                .borrow_mut()
+                .last_item_size = None;
+            cx.notify();
+        }
+    }
+
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // This happens when we changed branches, we should refresh our search as well
         if let QueryState::Pending(query) = &mut self.search_state.state {
             let query = std::mem::take(query);
@@ -4393,6 +5486,8 @@ impl Render for GitGraph {
                 format!("Error loading: {}", error)
             } else if is_loading {
                 "Loading".to_string()
+            } else if self.commit_filters.is_active() {
+                "No commits match the current filters".to_string()
             } else {
                 "No commits found".to_string()
             };
@@ -4519,8 +5614,8 @@ impl Render for GitGraph {
                                 )),
                         )
                         .child({
-                            let row_height = Self::row_height(window, cx);
-                            let selected_entry_idx = self.selected_entry_idx;
+                            let row_height = self.row_height(window);
+                            let selected_entry_indices = self.selected_entry_indices.clone();
                             let hovered_entry_idx = self.hovered_entry_idx;
                             let context_menu_target_index = self
                                 .context_menu
@@ -4548,7 +5643,7 @@ impl Render for GitGraph {
                                 .width_config(table_width_config)
                                 .column_filter(table_filter)
                                 .map_row(move |(index, row), window, cx| {
-                                    let is_selected = selected_entry_idx == Some(index);
+                                    let is_selected = selected_entry_indices.contains(&index);
                                     let is_hovered = hovered_entry_idx == Some(index);
                                     let is_context_menu_target =
                                         context_menu_target_index == Some(index);
@@ -4713,7 +5808,41 @@ impl Render for GitGraph {
                 })
         };
 
+        let zoom = cx.listener(|this, event: &ScrollEvent, window, cx| {
+            let current = this.font_size.unwrap_or_else(|| window.rem_size());
+            let delta = event.delta.pixel_delta(px(1.)).y;
+            if delta != px(0.) {
+                let step = if event.delta.precise() {
+                    delta / 24.
+                } else {
+                    px(delta.signum())
+                };
+                this.set_font_size(Some((current + step).clamp(px(10.), px(24.))), cx);
+            }
+            cx.stop_propagation();
+        });
+
         div()
+            .relative()
+            .child(
+                gpui::canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+                    move |_, hitbox, window, _| {
+                        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && hitbox.should_handle_scroll(window)
+                                && (event.control || event.modifiers.secondary(cx))
+                            {
+                                zoom(event, window, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .on_action(cx.listener(|this, _: &ResetFontSize, _, cx| this.set_font_size(None, cx)))
             .key_context("GitGraph")
             .track_focus(&self.focus_handle)
             .size_full()
@@ -4748,14 +5877,16 @@ impl Render for GitGraph {
             }))
             .on_action(cx.listener(|this, _: &ToggleCaseSensitive, _window, cx| {
                 this.search_state.case_sensitive = !this.search_state.case_sensitive;
+                this.commit_filters.message_case_sensitive = this.search_state.case_sensitive;
                 this.search_state.state.next_state();
+                this.on_filters_changed(cx);
                 cx.emit(ItemEvent::Edit);
                 cx.notify();
             }))
             .child(
                 v_flex()
                     .size_full()
-                    .child(self.render_search_bar(cx))
+                    .child(self.render_filter_bar(cx))
                     .child(div().flex_1().child(content)),
             )
             .children(self.context_menu.as_ref().map(|context_menu| {
@@ -4771,6 +5902,7 @@ impl Render for GitGraph {
                 window.dispatch_action(Box::new(FocusSearch), cx);
                 cx.stop_propagation();
             }))
+            .into_any_element()
     }
 }
 
@@ -4836,7 +5968,10 @@ impl Item for GitGraph {
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
             })
-            .map_or_else(|| "Git Graph".into(), |name| SharedString::from(name))
+            .map_or_else(
+                || "Git Graph".into(),
+                |name| format!("Git Graph · {name}").into(),
+            )
     }
 
     fn show_toolbar(&self) -> bool {
@@ -4971,6 +6106,7 @@ impl workspace::SerializableItem for GitGraph {
 
                     graph.search_state.case_sensitive =
                         state.search_case_sensitive.unwrap_or(false);
+                    graph.commit_filters.message_case_sensitive = graph.search_state.case_sensitive;
 
                     if let Some(query) = &state.search_query
                         && !query.is_empty()
@@ -5340,6 +6476,9 @@ pub fn generate_random_commit_dag(
         };
 
         commits.push(Arc::new(InitialGraphCommitData {
+            author_name: Default::default(),
+            author_email: Default::default(),
+            message: Default::default(),
             sha,
             parents,
             ref_names,
@@ -5891,21 +7030,33 @@ mod tests {
 
         let commits = vec![
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: oid1,
                 parents: smallvec![oid2, oid3],
                 ref_names: vec!["HEAD".into()],
             }),
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: oid2,
                 parents: smallvec![oid4],
                 ref_names: vec![],
             }),
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: oid3,
                 parents: smallvec![oid4],
                 ref_names: vec![],
             }),
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: oid4,
                 parents: smallvec![],
                 ref_names: vec![],
@@ -5930,16 +7081,25 @@ mod tests {
 
         let commits = vec![
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: oid1,
                 parents: smallvec![oid2],
                 ref_names: vec!["HEAD".into()],
             }),
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: oid2,
                 parents: smallvec![oid3],
                 ref_names: vec![],
             }),
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: oid3,
                 parents: smallvec![],
                 ref_names: vec![],
@@ -5952,6 +7112,174 @@ mod tests {
         if let Err(error) = verify_all_invariants(&graph_data, &commits) {
             panic!("Graph invariant violation for linear commits:\n{}", error);
         }
+    }
+
+    #[test]
+    fn test_git_graph_filters_intersect_dimensions_and_follow_ref_ancestors() {
+        let oid = |byte| Oid::from_bytes(&[byte; 20]).expect("valid test commit hash");
+        let make_commit = |number,
+                           parent: Option<u8>,
+                           reference: Option<&'static str>,
+                           author: &'static str,
+                           message: &'static str| {
+            Arc::new(InitialGraphCommitData {
+                sha: oid(number),
+                parents: parent.into_iter().map(oid).collect(),
+                ref_names: reference.into_iter().map(SharedString::from).collect(),
+                author_name: author.into(),
+                author_email: Default::default(),
+                message: message.into(),
+            })
+        };
+        let mut graph = GraphData::new(8);
+        graph.add_commits(&[
+            make_commit(
+                1,
+                Some(3),
+                Some("HEAD -> main"),
+                "Ada",
+                "Subject\n\nKEYWORD",
+            ),
+            make_commit(2, Some(4), Some("tag: v1"), "Grace", "Keyword"),
+            make_commit(3, Some(4), None, "Someone else", "Keyword"),
+            make_commit(4, None, None, "Grace", "Keyword in ancestor"),
+            make_commit(5, None, Some("other"), "Grace", "Keyword outside refs"),
+        ]);
+        let author = |name: &'static str| FilterAuthor {
+            name: name.into(),
+            email: Default::default(),
+        };
+        let mut filters = CommitFilters {
+            refs: ["main".into(), "tag: v1".into()].into_iter().collect(),
+            authors: [author("Ada"), author("Grace")].into_iter().collect(),
+            message: "keyword".into(),
+            ..Default::default()
+        };
+        let filtered = filters.apply(&graph);
+        assert_eq!(
+            filtered
+                .commits
+                .iter()
+                .map(|entry| entry.data.sha)
+                .collect::<Vec<_>>(),
+            vec![oid(1), oid(2), oid(4)]
+        );
+        assert!(
+            filtered
+                .lines
+                .iter()
+                .any(|line| line.child == oid(1) && line.parent == oid(4))
+        );
+        assert_eq!(filtered.commits[0].data.parents.as_slice(), &[oid(3)]);
+
+        for hash in ["04".into(), oid(4).to_string()] {
+            filters.hash = hash;
+            let filtered = filters.apply(&graph);
+            assert_eq!(filtered.commits.len(), 1);
+            assert_eq!(filtered.commits[0].data.sha, oid(4));
+        }
+        filters.hash = "05".into();
+        assert!(filters.apply(&graph).commits.is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_git_graph_filter_pickers_use_search_and_keyboard_multiselect(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", menu::Confirm, Some("Picker > Editor")),
+                gpui::KeyBinding::new("escape", menu::Cancel, Some("Picker > Editor")),
+                gpui::KeyBinding::new("down", menu::SelectNext, Some("Picker > Editor")),
+            ]);
+        });
+
+        let project_path = Path::new(util::path!("/project"));
+        let git_path = Path::new(util::path!("/project/.git"));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(project_path, json!({ ".git": {}, "file.txt": "" }))
+            .await;
+        let lookup_commit = |number, reference: &'static str, author: &'static str| {
+            Arc::new(InitialGraphCommitData {
+                sha: Oid::from_bytes(&[number; 20]).expect("valid test commit hash"),
+                parents: SmallVec::new(),
+                ref_names: vec![reference.into()],
+                author_name: author.into(),
+                author_email: Default::default(),
+                message: Default::default(),
+            })
+        };
+        fs.set_graph_commits(
+            git_path,
+            vec![
+                lookup_commit(1, "HEAD -> main", "Ada"),
+                lookup_commit(2, "tag: v1", "Grace"),
+            ],
+        );
+        let project = Project::test(fs, [project_path], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("active repository")
+        });
+        let (graph, visual) = cx.add_window_view(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                WeakEntity::new_invalid(),
+                None,
+                window,
+                cx,
+            )
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.focus(&graph.focus_handle(cx), cx);
+            window.draw(cx).clear(cx);
+        });
+
+        let open_filter = |visual: &mut gpui::VisualTestContext, label| {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = visual
+                .debug_bounds(label)
+                .expect("filter trigger should be rendered");
+            visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+            for _ in 0..3 {
+                visual.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+            }
+        };
+        open_filter(visual, "git-graph-refs");
+        visual.update(|window, cx| assert!(!graph.focus_handle(cx).is_focused(window)));
+        visual.simulate_keystrokes("enter");
+        graph.read_with(&*visual, |view, _| assert!(view.commit_filters.head));
+        visual.simulate_input("V1");
+        visual.simulate_keystrokes("enter");
+        graph.read_with(&*visual, |view, _| {
+            assert!(view.commit_filters.refs.contains("tag: v1"))
+        });
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| assert!(graph.focus_handle(cx).is_focused(window)));
+
+        open_filter(visual, "git-graph-authors");
+        visual.simulate_keystrokes("down enter");
+        graph.read_with(&*visual, |view, _| {
+            assert!(
+                view.commit_filters
+                    .authors
+                    .iter()
+                    .any(|author| author.name.as_str() == "Ada")
+            );
+            assert!(view.commit_filters.me_email.is_none());
+        });
+        visual.simulate_input("grace");
+        visual.simulate_keystrokes("enter escape");
+        graph.read_with(&*visual, |view, _| {
+            assert_eq!(view.commit_filters.author_count(), 2)
+        });
+        visual.update(|window, cx| assert!(graph.focus_handle(cx).is_focused(window)));
     }
 
     #[test]
@@ -6366,6 +7694,9 @@ mod tests {
         );
 
         let commits = vec![Arc::new(InitialGraphCommitData {
+            author_name: Default::default(),
+            author_email: Default::default(),
+            message: Default::default(),
             sha: Oid::from_bytes(&[1; 20]).unwrap(),
             parents: smallvec![],
             ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
@@ -6758,7 +8089,12 @@ mod tests {
         .await;
 
         let mut rng = StdRng::seed_from_u64(99);
-        let commits = generate_random_commit_dag(&mut rng, 20, false);
+        let mut commits = generate_random_commit_dag(&mut rng, 20, false);
+        for commit in &mut commits {
+            Arc::get_mut(commit)
+                .expect("fixture commit is uniquely owned")
+                .message = "some query".into();
+        }
         fs.set_graph_commits(Path::new("/project/.git"), commits.clone());
 
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
@@ -6773,8 +8109,8 @@ mod tests {
         let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
-        let workspace_weak =
-            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let workspace_weak = workspace.downgrade();
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
@@ -6788,11 +8124,10 @@ mod tests {
         });
         cx.run_until_parked();
 
-        cx.draw(
-            point(px(0.), px(0.)),
-            gpui::size(px(1200.), px(800.)),
-            |_, _| git_graph.clone().into_any_element(),
-        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
 
         let commit_count = git_graph.read_with(&*cx, |graph, _| graph.graph_data.commits.len());
@@ -6853,11 +8188,16 @@ mod tests {
             .expect("deserialization should succeed");
         cx.run_until_parked();
 
-        cx.draw(
-            point(px(0.), px(0.)),
-            gpui::size(px(1200.), px(800.)),
-            |_, _| restored_graph.clone().into_any_element(),
-        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(
+                Box::new(restored_graph.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
 
         let restored_commit_count =
@@ -6897,10 +8237,31 @@ mod tests {
 
         restored_graph.read_with(&*cx, |graph, cx| {
             let editor_text = graph.search_state.editor.read(cx).text(cx);
+            assert_eq!(graph.commit_filters.message, "some query");
             assert_eq!(
                 editor_text, "some query",
                 "search query text should be restored in editor"
             );
+        });
+
+        restored_graph.update_in(cx, |graph, window, cx| {
+            graph.hash_filter_editor.update(cx, |editor, cx| {
+                editor.set_text(target_sha.to_string(), window, cx);
+            });
+        });
+        restored_graph.read_with(cx, |graph, _| {
+            assert_eq!(graph.graph_data.commits.len(), 1);
+            assert_eq!(graph.graph_data.commits[0].data.sha, target_sha);
+        });
+
+        restored_graph.update_in(cx, |graph, window, cx| {
+            graph.search_state.editor.update(cx, |editor, cx| {
+                editor.set_text("SOME QUERY", window, cx);
+            });
+        });
+        restored_graph.read_with(cx, |graph, _| {
+            assert!(graph.graph_data.commits.is_empty());
+            assert_eq!(graph.commit_filters.hash, target_sha.to_string());
         });
     }
 
@@ -6923,16 +8284,25 @@ mod tests {
         let third_sha = Oid::from_bytes(&[3; 20]).unwrap();
         let commits = vec![
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: first_sha,
                 parents: smallvec![target_sha],
                 ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
             }),
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: target_sha,
                 parents: smallvec![third_sha],
                 ref_names: vec![],
             }),
             Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: third_sha,
                 parents: smallvec![],
                 ref_names: vec![],
@@ -7053,11 +8423,17 @@ mod tests {
             Path::new("/project/.git"),
             vec![
                 Arc::new(InitialGraphCommitData {
+                    author_name: Default::default(),
+                    author_email: Default::default(),
+                    message: Default::default(),
                     sha: initial_head,
                     parents: smallvec![initial_stash],
                     ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
                 }),
                 Arc::new(InitialGraphCommitData {
+                    author_name: Default::default(),
+                    author_email: Default::default(),
+                    message: Default::default(),
                     sha: initial_stash,
                     parents: smallvec![],
                     ref_names: vec!["refs/stash".into()],
@@ -7118,11 +8494,17 @@ mod tests {
             Path::new("/project/.git"),
             vec![
                 Arc::new(InitialGraphCommitData {
+                    author_name: Default::default(),
+                    author_email: Default::default(),
+                    message: Default::default(),
                     sha: updated_head,
                     parents: smallvec![updated_stash],
                     ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
                 }),
                 Arc::new(InitialGraphCommitData {
+                    author_name: Default::default(),
+                    author_email: Default::default(),
+                    message: Default::default(),
                     sha: updated_stash,
                     parents: smallvec![],
                     ref_names: vec!["refs/stash".into()],
@@ -7184,6 +8566,9 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: head,
                 parents: smallvec![],
                 ref_names: vec!["HEAD -> main".into()],
@@ -7234,6 +8619,9 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: head,
                 parents: smallvec![],
                 ref_names: vec!["HEAD -> main".into(), "tag: v1.0.0".into()],
@@ -7316,7 +8704,7 @@ mod tests {
                 "graph should load dummy commits"
             );
 
-            let row_height = GitGraph::row_height(window, cx);
+            let row_height = GitGraph::row_height_at(window, window.rem_size());
             let origin_y = px(100.0);
             graph.graph_canvas_bounds.set(Some(Bounds {
                 origin: point(px(0.0), origin_y),
@@ -7466,37 +8854,40 @@ mod tests {
         });
         cx.run_until_parked();
 
-        cx.draw(
-            point(px(0.), px(0.)),
-            gpui::size(px(1200.), px(800.)),
-            |_, _| git_graph.clone().into_any_element(),
-        );
-        cx.run_until_parked();
-
-        git_graph.update_in(cx, |graph, window, cx| {
-            let commit_count = graph.graph_data.commits.len();
-            assert!(
-                commit_count > 0,
-                "need at least one commit to measure item height"
+        for size in [None, Some(px(10.)), Some(px(24.)), None] {
+            git_graph.update_in(cx, |graph, _, cx| graph.set_font_size(size, cx));
+            cx.draw(
+                point(px(0.), px(0.)),
+                gpui::size(px(1200.), px(800.)),
+                |_, _| git_graph.clone().into_any_element(),
             );
+            cx.run_until_parked();
 
-            let table_state = graph.table_interaction_state.read(cx);
-            let item_size = table_state.scroll_handle.0.borrow().last_item_size.expect(
-                "uniform_list should have populated last_item_size after draw(); \
-                     the table has not been laid out",
-            );
+            git_graph.update_in(cx, |graph, window, cx| {
+                let commit_count = graph.graph_data.commits.len();
+                assert!(
+                    commit_count > 0,
+                    "need at least one commit to measure item height"
+                );
 
-            let measured_item_height = item_size.contents.height / commit_count as f32;
-            let computed_row_height = GitGraph::row_height(window, cx);
+                let table_state = graph.table_interaction_state.read(cx);
+                let item_size = table_state.scroll_handle.0.borrow().last_item_size.expect(
+                    "uniform_list should have populated last_item_size after draw(); \
+                         the table has not been laid out",
+                );
 
-            assert_eq!(
-                computed_row_height, measured_item_height,
-                "GitGraph::row_height ({}) must exactly match the height that \
-                 uniform_list measured for each table row ({}). \
-                 A mismatch means the canvas and table rows will drift when scrolling.",
-                computed_row_height, measured_item_height,
-            );
-        });
+                let measured_item_height = item_size.contents.height / commit_count as f32;
+                let computed_row_height = graph.row_height(window);
+
+                assert_eq!(
+                    computed_row_height, measured_item_height,
+                    "GitGraph::row_height ({}) must exactly match the height that \
+                     uniform_list measured for each table row ({}). \
+                     A mismatch means the canvas and table rows will drift when scrolling.",
+                    computed_row_height, measured_item_height,
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -7529,27 +8920,26 @@ mod tests {
         let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
-        let workspace_weak =
-            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
 
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
                 repository.read(cx).id,
                 project.read(cx).git_store().clone(),
-                workspace_weak,
+                workspace.downgrade(),
                 None,
                 window,
                 cx,
             )
         });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
         cx.run_until_parked();
 
         let draw_and_measure = |cx: &mut gpui::VisualTestContext| {
-            cx.draw(
-                point(px(0.), px(0.)),
-                gpui::size(px(1200.), px(800.)),
-                |_, _| git_graph.clone().into_any_element(),
-            );
+            cx.update(|window, cx| window.draw(cx).clear(cx));
             git_graph.read_with(&*cx, |graph, _| {
                 graph
                     .graph_canvas_bounds
@@ -7605,6 +8995,9 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).unwrap();
         let commits = vec![Arc::new(InitialGraphCommitData {
+            author_name: Default::default(),
+            author_email: Default::default(),
+            message: Default::default(),
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec![
@@ -7672,6 +9065,9 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).unwrap();
         let commits = vec![Arc::new(InitialGraphCommitData {
+            author_name: Default::default(),
+            author_email: Default::default(),
+            message: Default::default(),
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec![
@@ -7746,6 +9142,197 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_default_git_graph_open_reuses_recent_terminal_pane_and_respects_moves(
+        cx: &mut TestAppContext,
+    ) {
+        use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
+        use workspace::{Panel, SplitDirection, SplitMode};
+
+        init_test(cx);
+        cx.update(terminal_view::init);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(util::path!("/project"));
+        let git_dir = Path::new(util::path!("/project/.git"));
+        fs.insert_tree(root, json!({ ".git": {}, "file.txt": "" }))
+            .await;
+        let sha = Oid::from_bytes(&[1; 20]).expect("valid fixture SHA");
+        fs.set_graph_commits(
+            git_dir,
+            vec![Arc::new(InitialGraphCommitData {
+                sha,
+                parents: SmallVec::new(),
+                ref_names: vec!["HEAD -> main".into()],
+                author_name: "Author".into(),
+                author_email: "author@example.com".into(),
+                message: "Commit".into(),
+            })],
+        );
+        fs.set_commit_data(
+            git_dir,
+            [(
+                CommitData {
+                    sha,
+                    parents: SmallVec::new(),
+                    author_name: "Author".into(),
+                    author_email: "author@example.com".into(),
+                    commit_timestamp: 1_700_000_000,
+                    subject: "Commit".into(),
+                    message: "Commit".into(),
+                },
+                false,
+            )],
+        );
+        let project = Project::test(fs, [root], cx).await;
+        cx.run_until_parked();
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let (terminal_panel, original_pane, center_pane, dock) =
+            workspace.update_in(cx, |workspace, window, cx| {
+                let terminal_panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                let original_pane = terminal_panel.read(cx).pane().expect("terminal pane");
+                workspace.add_panel(terminal_panel.clone(), window, cx);
+                (
+                    terminal_panel,
+                    original_pane,
+                    workspace.active_pane().clone(),
+                    workspace.bottom_dock().clone(),
+                )
+            });
+        let terminals = cx.update(|window, cx| {
+            let terminals: [_; 2] = std::array::from_fn(|_| {
+                let terminal = cx.new(|cx| {
+                    terminal::TerminalBuilder::new_display_only(
+                        terminal::terminal_settings::CursorShape::default(),
+                        terminal::terminal_settings::AlternateScroll::On,
+                        None,
+                        0,
+                        cx.background_executor(),
+                        util::paths::PathStyle::local(),
+                    )
+                    .subscribe(cx)
+                });
+                let view = cx.new(|cx| {
+                    TerminalView::new(
+                        terminal,
+                        workspace.downgrade(),
+                        None,
+                        project.downgrade(),
+                        window,
+                        cx,
+                    )
+                });
+                original_pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(view.clone()), true, true, None, window, cx);
+                });
+                view
+            });
+            window.draw(cx).clear(cx);
+            terminals
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .focus_panel::<TerminalPanel>(window, cx)
+                .expect("registered terminal panel");
+        });
+        original_pane.update_in(cx, |pane, window, cx| {
+            pane.split(SplitDirection::Right, SplitMode::MovePane, window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let recent_pane = terminal_panel.read_with(&*cx, |panel, _| {
+            assert_eq!(panel.panes().len(), 2);
+            panel.pane().expect("recent terminal pane")
+        });
+        assert_ne!(recent_pane, original_pane);
+
+        let open_graph = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.focus(&center_pane.focus_handle(cx), cx);
+                window.draw(cx).clear(cx);
+                window.dispatch_action(Open.boxed_clone(), cx);
+            });
+            cx.run_until_parked();
+        };
+        dock.update_in(cx, |dock, window, cx| dock.set_open(false, window, cx));
+        open_graph(cx);
+        assert!(dock.read_with(&*cx, |dock, _| dock.is_open()));
+        let graph = recent_pane.read_with(&*cx, |pane, _| {
+            assert!(
+                pane.items_of_type::<TerminalView>()
+                    .any(|item| item == terminals[1])
+            );
+            assert_eq!(pane.items_of_type::<GitGraph>().count(), 1);
+            pane.active_item()
+                .and_then(|item| item.downcast::<GitGraph>())
+                .expect("graph next to terminal")
+        });
+        original_pane.read_with(&*cx, |pane, _| {
+            assert!(
+                pane.items_of_type::<TerminalView>()
+                    .any(|item| item == terminals[0])
+            );
+            assert_eq!(pane.items_of_type::<GitGraph>().count(), 0);
+        });
+        graph.update(cx, |view, cx| {
+            view.commit_filters.head = true;
+            view.on_filters_changed(cx);
+            view.select_commit_by_sha(sha, cx);
+        });
+        cx.run_until_parked();
+
+        dock.update_in(cx, |dock, window, cx| dock.set_open(false, window, cx));
+        assert!(!dock.read_with(&*cx, |dock, _| dock.is_open()));
+        open_graph(cx);
+        assert!(dock.read_with(&*cx, |dock, _| dock.is_open()));
+        recent_pane.read_with(&*cx, |pane, _| {
+            assert_eq!(
+                pane.items_of_type::<GitGraph>().collect::<Vec<_>>(),
+                vec![graph.clone()]
+            );
+        });
+        graph.read_with(&*cx, |view, _| {
+            assert!(view.commit_filters.head);
+            assert_eq!(view.selected_entry_idx, Some(0));
+        });
+
+        cx.update(|window, cx| {
+            workspace::move_item(
+                &recent_pane,
+                &center_pane,
+                graph.entity_id(),
+                0,
+                true,
+                window,
+                cx,
+            );
+        });
+        dock.update_in(cx, |dock, window, cx| dock.set_open(false, window, cx));
+        open_graph(cx);
+        assert!(!dock.read_with(&*cx, |dock, _| dock.is_open()));
+        assert!(recent_pane.read_with(&*cx, |pane, _| {
+            pane.items_of_type::<GitGraph>().next().is_none()
+        }));
+        center_pane.read_with(&*cx, |pane, _| {
+            assert_eq!(
+                pane.items_of_type::<GitGraph>().collect::<Vec<_>>(),
+                vec![graph.clone()]
+            );
+            assert_eq!(
+                pane.active_item()
+                    .and_then(|item| item.downcast::<GitGraph>()),
+                Some(graph.clone())
+            );
+        });
+        graph.read_with(&*cx, |view, _| {
+            assert!(view.commit_filters.head);
+            assert_eq!(view.selected_entry_idx, Some(0));
+        });
+    }
+
+    #[gpui::test]
     async fn test_open_at_commit_reuses_loaded_graph(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -7762,11 +9349,17 @@ mod tests {
             Path::new("/project/.git"),
             vec![
                 Arc::new(InitialGraphCommitData {
+                    author_name: Default::default(),
+                    author_email: Default::default(),
+                    message: Default::default(),
                     sha: second_sha,
                     parents: smallvec![first_sha],
                     ref_names: vec!["HEAD -> main".into()],
                 }),
                 Arc::new(InitialGraphCommitData {
+                    author_name: Default::default(),
+                    author_email: Default::default(),
+                    message: Default::default(),
                     sha: first_sha,
                     parents: smallvec![],
                     ref_names: Vec::new(),
@@ -7860,6 +9453,9 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: first_sha,
                 parents: smallvec![],
                 ref_names: vec!["HEAD -> main".into()],
@@ -7970,6 +9566,409 @@ mod tests {
     }
 
     #[gpui::test]
+    #[ignore = "requires ZED_GIT_GRAPH_TEST_REPOSITORY to point to a local Git worktree"]
+    async fn test_git_graph_real_repository(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(terminal_view::init);
+        cx.executor().allow_parking();
+
+        let root = std::path::PathBuf::from(
+            std::env::var_os("ZED_GIT_GRAPH_TEST_REPOSITORY")
+                .expect("set ZED_GIT_GRAPH_TEST_REPOSITORY to a local Git worktree"),
+        );
+        let project =
+            Project::test(fs::RealFs::new(None, cx.executor()), [root.as_path()], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("provided worktree should have an active repository")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let (terminal_panel, center_pane, previous_editor) =
+            workspace.update_in(cx, |workspace, window, cx| {
+                let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                workspace.add_panel(panel.clone(), window, cx);
+                let previous_editor = cx.new(|cx| Editor::multi_line(window, cx));
+                workspace.add_item_to_active_pane(
+                    Box::new(previous_editor.clone()),
+                    None,
+                    true,
+                    window,
+                    cx,
+                );
+                let center_pane = workspace.active_pane().clone();
+                open_or_reuse_graph(
+                    workspace,
+                    repository.read(cx).id,
+                    project.read(cx).git_store().clone(),
+                    LogSource::All,
+                    None,
+                    window,
+                    cx,
+                );
+                (panel, center_pane, previous_editor)
+            });
+        let (terminal_pane, graph) = terminal_panel.read_with(&*cx, |panel, cx| {
+            panel
+                .panes()
+                .into_iter()
+                .find_map(|pane| {
+                    let graph = pane.read(cx).items_of_type::<GitGraph>().next()?;
+                    Some((pane.clone(), graph))
+                })
+                .expect("the real repository graph should open in the terminal area")
+        });
+        graph
+            .condition::<ItemEvent>(cx, |graph, _| {
+                matches!(
+                    graph.graph_data.max_commit_count,
+                    AllCommitCount::FullyLoaded(_)
+                )
+            })
+            .await;
+
+        let (base, head) = graph.update(cx, |graph, cx| {
+            assert!(
+                graph.graph_data.commits.len() >= 3,
+                "fixture repository must have at least three commits"
+            );
+            let head = graph.graph_data.commits[0].data.sha;
+            let base = graph.graph_data.commits[2].data.sha;
+            graph.select_entry(0, ScrollStrategy::Nearest, cx);
+            graph.select_entry_with_modifiers(
+                2,
+                ScrollStrategy::Nearest,
+                gpui::Modifiers::shift(),
+                cx,
+            );
+            assert_eq!(graph.selected_entry_indices, BTreeSet::from([0, 1, 2]));
+            assert_eq!(graph.selected_commit_range(), Some((base, head)));
+            (base, head)
+        });
+        let expected = std::process::Command::new("git")
+            .current_dir(&root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["diff", "--name-only", "--no-renames", "-z"])
+            .arg(base.to_string())
+            .arg(head.to_string())
+            .arg("--")
+            .output()
+            .expect("run Git to verify changed files");
+        assert!(
+            expected.status.success(),
+            "git diff failed: {}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+        let expected = String::from_utf8_lossy(&expected.stdout);
+        let expected = expected.split_terminator('\0').collect::<BTreeSet<_>>();
+        assert!(
+            !expected.is_empty(),
+            "selected endpoints must have changed files"
+        );
+
+        graph
+            .condition::<ItemEvent>(cx, |graph, _| graph.selected_commit_diff.is_some())
+            .await;
+        graph.read_with(cx, |graph, _| {
+            let diff = graph
+                .selected_commit_diff
+                .as_ref()
+                .expect("range diff loaded");
+            let actual = diff
+                .files
+                .iter()
+                .map(|file| file.path.as_unix_str())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(actual, expected, "changed files between {base} and {head}");
+        });
+
+        let path = graph.update_in(cx, |graph, window, cx| {
+            let file = graph
+                .selected_commit_diff
+                .as_ref()
+                .and_then(|diff| diff.files.first())
+                .expect("changed file exists");
+            let entry = ChangedFileEntry::from_commit_file(file, cx);
+            entry.open_in_commit_view(
+                &head.to_string().into(),
+                Some(base),
+                &repository.downgrade(),
+                &workspace.downgrade(),
+                window,
+                cx,
+            );
+            entry.repo_path
+        });
+        center_pane
+            .condition::<workspace::pane::Event>(cx, |pane, cx| {
+                pane.active_item()
+                    .and_then(|item| item.downcast::<CommitView>())
+                    .is_some_and(|view| view.read(cx).file_filter() == Some(&path))
+            })
+            .await;
+
+        let check_focus_and_go_back = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let view = center_pane
+                    .read(cx)
+                    .active_item()
+                    .and_then(|item| item.downcast::<CommitView>())
+                    .expect("the diff is active in the original center pane");
+                let focus_handle = view.focus_handle(cx);
+                assert!(focus_handle.is_focused(window), "the diff editor receives focus");
+                assert!(
+                    focus_handle.contains_focused(window, cx),
+                    "the focused diff editor is present in the rendered focus tree"
+                );
+                let terminal_pane = terminal_pane.read(cx);
+                assert_eq!(terminal_pane.items_len(), 1);
+                assert_eq!(
+                    terminal_pane.active_item().and_then(|item| item.downcast()),
+                    Some(graph.clone())
+                );
+            });
+
+            center_pane.update_in(cx, |pane, window, cx| {
+                pane.navigate_backward(&Default::default(), window, cx);
+            });
+            cx.run_until_parked();
+            center_pane.read_with(cx, |pane, _| {
+                assert_eq!(
+                    pane.active_item().and_then(|item| item.downcast()),
+                    Some(previous_editor.clone())
+                );
+            });
+        };
+        check_focus_and_go_back(cx);
+
+        let commit_sha = head.to_string();
+        graph.update_in(cx, |graph, window, cx| {
+            graph.select_commit_by_sha(head, cx);
+            assert_eq!(graph.selected_commit_range(), None);
+            graph.focus_handle.focus(window, cx);
+            graph.open_selected_commit_view(window, cx);
+        });
+        center_pane
+            .condition::<workspace::pane::Event>(cx, |pane, cx| {
+                pane.active_item()
+                    .and_then(|item| item.downcast::<CommitView>())
+                    .is_some_and(|view| {
+                        let view = view.read(cx);
+                        view.file_filter().is_none() && view.commit_sha().as_ref() == commit_sha
+                    })
+            })
+            .await;
+        check_focus_and_go_back(cx);
+
+        graph.update_in(cx, |graph, window, cx| {
+            graph.hash_filter_editor.update(cx, |editor, cx| {
+                editor.set_text(head.to_string(), window, cx);
+            });
+        });
+        graph.read_with(cx, |graph, _| {
+            assert_eq!(graph.graph_data.commits.len(), 1);
+            assert_eq!(graph.graph_data.commits[0].data.sha, head);
+            assert_eq!(graph.selected_entry_indices, BTreeSet::from([0]));
+            assert_eq!(graph.selected_commit_range(), None);
+        });
+
+        let history = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["log", "HEAD", "--format=%H%x09%ae"])
+            .output()
+            .expect("read HEAD history");
+        assert!(history.status.success());
+        let history = String::from_utf8(history.stdout).expect("UTF-8 history");
+        let entries = history
+            .lines()
+            .map(|line| line.split_once('\t').expect("commit and author email"))
+            .collect::<Vec<_>>();
+        let expected_head = entries.iter().map(|(sha, _)| *sha).collect::<BTreeSet<_>>();
+        graph.update_in(cx, |graph, window, cx| {
+            graph.hash_filter_editor.update(cx, |editor, cx| {
+                editor.set_text("", window, cx);
+            });
+        });
+        let visible_shas = |graph: &GitGraph| {
+            graph
+                .graph_data
+                .commits
+                .iter()
+                .map(|entry| entry.data.sha.to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        graph.update(cx, |graph, cx| {
+            graph.commit_filters.head = true;
+            graph.refresh_filtered_graph(cx);
+            assert!(
+                visible_shas(graph)
+                    .iter()
+                    .map(String::as_str)
+                    .eq(expected_head)
+            );
+        });
+
+        let identity = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["config", "--get", "user.email"])
+            .output()
+            .expect("read repository identity");
+        if identity.status.success() {
+            let email = String::from_utf8(identity.stdout).expect("UTF-8 email");
+            let email = email.trim();
+            let expected_me = entries
+                .iter()
+                .filter_map(|(sha, author)| author.eq_ignore_ascii_case(email).then_some(*sha))
+                .collect::<BTreeSet<_>>();
+            graph.update(cx, |graph, cx| {
+                graph.commit_filters.me_email = Some(email.to_owned().into());
+                graph.refresh_filtered_graph(cx);
+                assert!(
+                    visible_shas(graph)
+                        .iter()
+                        .map(String::as_str)
+                        .eq(expected_me)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_git_graph_multiselect_opens_endpoint_file_diff(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(Path::new("/project"), json!({ ".git": {} }))
+            .await;
+        let shas = [1, 2, 3, 4].map(|byte| Oid::from_bytes(&[byte; 20]).expect("valid SHA"));
+        let repository_path = Path::new("/project/.git");
+        fs.set_graph_commits(
+            repository_path,
+            shas.iter()
+                .enumerate()
+                .map(|(index, &sha)| {
+                    Arc::new(InitialGraphCommitData {
+                        sha,
+                        parents: shas.get(index + 1).copied().into_iter().collect(),
+                        ref_names: Vec::new(),
+                        author_name: Default::default(),
+                        author_email: Default::default(),
+                        message: Default::default(),
+                    })
+                })
+                .collect(),
+        );
+        fs.set_commit_data(
+            repository_path,
+            shas.iter().map(|&sha| {
+                (
+                    CommitData {
+                        sha,
+                        parents: smallvec![],
+                        author_name: "Author".into(),
+                        author_email: "author@example.com".into(),
+                        commit_timestamp: 1_700_000_000,
+                        subject: "Commit subject".into(),
+                        message: "Commit message".into(),
+                    },
+                    false,
+                )
+            }),
+        );
+
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(&*cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("repository should load")
+        });
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            let scroll = ScrollStrategy::Nearest;
+            graph.select_entry(1, scroll, cx);
+            assert_eq!(graph.selected_entry_indices, BTreeSet::from([1]));
+            graph.select_entry_with_modifiers(3, scroll, gpui::Modifiers::shift(), cx);
+            assert_eq!(graph.selected_entry_indices, BTreeSet::from([1, 2, 3]));
+            assert_eq!(graph.selected_commit_range(), Some((shas[3], shas[1])));
+            graph.select_entry_with_modifiers(2, scroll, gpui::Modifiers::shift(), cx);
+            assert_eq!(graph.selected_entry_indices, BTreeSet::from([1, 2]));
+
+            graph.select_entry_with_modifiers(0, scroll, gpui::Modifiers::control(), cx);
+            assert_eq!(graph.selected_entry_indices, BTreeSet::from([0, 1, 2]));
+            graph.select_entry_with_modifiers(
+                1,
+                scroll,
+                gpui::Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(graph.selected_entry_indices, BTreeSet::from([0, 2]));
+            let (base, head) = graph.selected_commit_range().expect("two endpoints");
+            assert_eq!((base, head), (shas[2], shas[0]));
+
+            ChangedFileEntry::from_commit_file(
+                &CommitFile {
+                    path: RepoPath::new("file.txt").expect("valid repository path"),
+                    old_text: Some("before".to_owned()),
+                    new_text: Some("after".to_owned()),
+                    is_binary: false,
+                },
+                cx,
+            )
+            .open_in_commit_view(
+                &head.to_string().into(),
+                Some(base),
+                &repository.downgrade(),
+                &workspace.downgrade(),
+                window,
+                cx,
+            );
+
+            graph.select_entry(2, scroll, cx);
+            assert_eq!(graph.selected_entry_indices, BTreeSet::from([2]));
+            assert_eq!(graph.selected_commit_range(), None);
+        });
+        cx.run_until_parked();
+
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        pane.read_with(cx, |pane, cx| {
+            let view = pane
+                .active_item()
+                .and_then(|item| item.downcast::<CommitView>())
+                .expect("range file diff should open");
+            let view = view.read(cx);
+            assert_eq!(view.tab_content_text(0, cx).as_ref(), "0303030..0101010");
+            assert_eq!(
+                view.file_filter().map(|path| path.as_unix_str()),
+                Some("file.txt")
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_git_graph_navigation(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -8031,6 +10030,46 @@ mod tests {
             |_, _| multi_workspace.clone().into_any_element(),
         );
         cx.run_until_parked();
+
+        let (position, font_size) = git_graph.update_in(cx, |graph, window, _| {
+            let bounds = graph
+                .graph_canvas_bounds
+                .get()
+                .expect("graph canvas was painted");
+            (bounds.center(), window.rem_size())
+        });
+        let scroll = ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(point(0., 1.)),
+            ..Default::default()
+        };
+        cx.simulate_event(scroll.clone());
+        assert_eq!(git_graph.read_with(cx, |graph, _| graph.font_size), None);
+
+        cx.simulate_event(ScrollEvent {
+            modifiers: gpui::Modifiers::control(),
+            ..scroll
+        });
+        assert_eq!(
+            git_graph.read_with(cx, |graph, _| graph.font_size),
+            Some(font_size + px(1.))
+        );
+
+        cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(px(1200.), px(800.)),
+            |_, _| multi_workspace.clone().into_any_element(),
+        );
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(point(0., -1.)),
+            modifiers: gpui::Modifiers::control(),
+            ..Default::default()
+        });
+        assert_eq!(
+            git_graph.read_with(cx, |graph, _| graph.font_size),
+            Some(font_size)
+        );
 
         git_graph.update_in(cx, |graph, window, cx| {
             graph.focus_handle(cx).focus(window, cx);
@@ -8160,6 +10199,9 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: commit_sha,
                 parents: SmallVec::new(),
                 ref_names: Vec::new(),
@@ -8314,6 +10356,9 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                author_name: Default::default(),
+                author_email: Default::default(),
+                message: Default::default(),
                 sha: commit_sha,
                 parents: SmallVec::new(),
                 ref_names: vec!["HEAD -> feature-x".into()],
@@ -8455,6 +10500,9 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).unwrap();
         let commits = vec![Arc::new(InitialGraphCommitData {
+            author_name: Default::default(),
+            author_email: Default::default(),
+            message: Default::default(),
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec!["HEAD -> main".into()],
@@ -8535,6 +10583,9 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).expect("commit SHA should be valid");
         let commits = vec![Arc::new(InitialGraphCommitData {
+            author_name: Default::default(),
+            author_email: Default::default(),
+            message: Default::default(),
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec!["HEAD -> main".into()],
@@ -8576,8 +10627,8 @@ mod tests {
         let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
-        let workspace_weak =
-            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let workspace_weak = workspace.downgrade();
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
                 repository.read(cx).id,
@@ -8590,12 +10641,19 @@ mod tests {
         });
         cx.run_until_parked();
 
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(300.)));
+        cx.run_until_parked();
+
         git_graph.update_in(cx, |graph, window, cx| {
             graph.select_first(&menu::SelectFirst, window, cx);
         });
         cx.run_until_parked();
 
         git_graph.update(cx, |graph, cx| {
+            graph.commit_files_ratio = 0.95;
             graph.selected_commit_diff = Some(CommitDiff {
                 files: vec![CommitFile {
                     path: RepoPath::new("file.txt").expect("repository path should be valid"),
@@ -8609,11 +10667,6 @@ mod tests {
             cx.notify();
         });
 
-        cx.draw(
-            point(px(0.), px(0.)),
-            gpui::size(px(1200.), px(800.)),
-            |_, _| git_graph.clone().into_any_element(),
-        );
         cx.run_until_parked();
 
         let (message_scroll_handle, changed_files_scroll_handle) =
@@ -8628,28 +10681,54 @@ mod tests {
                     graph.changed_files_scroll_handle.clone(),
                 )
             });
-        let maximum_message_height = git_graph.update_in(cx, |_, window, cx| {
-            editor::hover_markdown_style(window, cx)
-                .base_text_style
-                .line_height_in_pixels(window.rem_size())
-                * 12.
-        });
         let message_bounds = message_scroll_handle.bounds();
         let changed_files_bounds = changed_files_scroll_handle.0.borrow().base_handle.bounds();
 
-        assert!(
-            message_bounds.size.height <= maximum_message_height,
-            "commit message viewport height ({}) should not exceed its maximum ({})",
-            message_bounds.size.height,
-            maximum_message_height,
-        );
         assert!(
             message_scroll_handle.max_offset().y > px(0.),
             "long commit message should be scrollable"
         );
         assert!(
-            message_bounds.bottom() <= changed_files_bounds.top(),
-            "commit message viewport {message_bounds:?} should not overlap changed files {changed_files_bounds:?}"
+            changed_files_bounds.bottom() <= message_bounds.top(),
+            "changed files {changed_files_bounds:?} should be above the commit details {message_bounds:?}"
+        );
+        assert!(
+            (message_bounds.size.height - px(COMMIT_DETAILS_MIN_HEIGHT)).abs() <= px(1.),
+            "the detail viewport should be constrained to its minimum height: {message_bounds:?}"
+        );
+        assert!(
+            message_bounds.bottom() <= px(300.),
+            "the short detail viewport should fit entirely inside the graph: {message_bounds:?}"
+        );
+
+        let files_scroll = changed_files_scroll_handle.0.borrow().base_handle.clone();
+        let files_offset = files_scroll.offset();
+        cx.simulate_event(ScrollEvent {
+            position: message_bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            message_scroll_handle.offset().y,
+            -message_scroll_handle.max_offset().y
+        );
+        assert_eq!(files_scroll.offset(), files_offset);
+
+        let grip = point(message_bounds.center().x, message_bounds.top() + px(1.));
+        let mouse_button = MouseButton::Left;
+        let modifiers = gpui::Modifiers::default();
+        cx.simulate_mouse_down(grip, mouse_button, modifiers);
+        cx.simulate_mouse_move(grip - point(px(0.), px(16.)), mouse_button, modifiers);
+        let target = grip - point(px(0.), px(48.));
+        cx.simulate_mouse_move(target, mouse_button, modifiers);
+        cx.simulate_mouse_up(target, mouse_button, modifiers);
+
+        cx.run_until_parked();
+        assert!(
+            message_scroll_handle.bounds().size.height > px(COMMIT_DETAILS_MIN_HEIGHT),
+            "the splitter should be grabbable from the detail side at minimum height"
         );
     }
 
@@ -8666,6 +10745,9 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).unwrap();
         let commits = vec![Arc::new(InitialGraphCommitData {
+            author_name: Default::default(),
+            author_email: Default::default(),
+            message: Default::default(),
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec!["HEAD -> main".into()],
