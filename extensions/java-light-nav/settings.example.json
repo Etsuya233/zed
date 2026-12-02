@@ -1,0 +1,12 @@
+{
+  "languages": {
+    "Java": {
+      "language_servers": ["java-light-nav"],
+      "semantic_tokens": "off",
+      "show_completions_on_input": false,
+      "format_on_save": "off"
+    },
+    "Gradle": {"enable_language_server": false},
+    "Gradle KTS": {"enable_language_server": false}
+  }
+}
