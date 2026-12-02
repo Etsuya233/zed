@@ -8,8 +8,9 @@ use collections::HashMap;
 
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, Entity, EventEmitter, Focusable, Font, Pixels, Subscription, WeakEntity,
-    canvas, prelude::*,
+    Action, AnyElement, AvailableSpace, Bounds, ContentMask, Element, Entity, EventEmitter,
+    Focusable, Font, GlobalElementId, InspectorElementId, LayoutId, Pixels, Style, Subscription,
+    WeakEntity, canvas, point, prelude::*, relative, size,
 };
 
 use language::{Buffer, Capability, HighlightedText};
@@ -23,8 +24,10 @@ use settings::{DiffViewStyle, SeedQuerySetting, Settings, SettingsStore, update_
 use text::{Bias, BufferId, OffsetRangeExt as _, Patch, ToPoint as _};
 
 use crate::{
-    display_map::CompanionExcerptPatch,
-    element::SplitSide,
+    display_map::{
+        BlockPlacement, BlockProperties, BlockStyle, CompanionExcerptPatch, CustomBlockId,
+    },
+    element::{EditorElement, SplitSide},
     split_editor_view::{SplitEditorState, SplitEditorView},
 };
 use ui::{Toggleable as _, Tooltip, prelude::*, render_modifiers};
@@ -544,6 +547,7 @@ pub struct SplittableEditor {
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
     last_width: Option<Pixels>,
+    scrollable_header: Option<(CustomBlockId, u32)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -557,6 +561,64 @@ struct LhsEditor {
 impl SplittableEditor {
     pub fn rhs_editor(&self) -> &Entity<Editor> {
         &self.rhs_editor
+    }
+
+    pub fn with_scrollable_header(
+        editor: Entity<Self>,
+        header: impl IntoElement,
+    ) -> impl IntoElement {
+        ScrollableHeaderEditor {
+            body: editor.clone().into_any_element(),
+            editor,
+            header: header.into_any_element(),
+        }
+    }
+
+    pub fn scrollable_header_rows(&self) -> u32 {
+        self.scrollable_header.map_or(0, |(_, rows)| rows)
+    }
+
+    fn set_scrollable_header_rows(
+        &mut self,
+        rows: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A single block in the right editor reserves room on both sides of a split diff.
+        match self.scrollable_header {
+            Some((block, previous_rows)) => {
+                self.rhs_editor.update(cx, |editor, cx| {
+                    let position = editor.scroll_position(cx);
+                    editor.resize_blocks(HashMap::from_iter([(block, rows)]), None, cx);
+                    // A text anchor below the header moves when the header changes height,
+                    // even when the viewport is still showing the header itself.
+                    if position.y < f64::from(previous_rows) {
+                        editor.set_scroll_position(position, window, cx);
+                    }
+                });
+                self.scrollable_header = Some((block, rows));
+            }
+            None => {
+                let blocks = self.rhs_editor.update(cx, |editor, cx| {
+                    editor.insert_blocks(
+                        [BlockProperties {
+                            placement: BlockPlacement::AboveHeaders(Anchor::Min),
+                            height: Some(rows),
+                            style: BlockStyle::Sticky,
+                            render: Arc::new(|cx| {
+                                div()
+                                    .h(cx.height as f32 * cx.line_height)
+                                    .into_any_element()
+                            }),
+                            priority: 0,
+                        }],
+                        None,
+                        cx,
+                    )
+                });
+                self.scrollable_header = blocks.first().copied().map(|block| (block, rows));
+            }
+        }
     }
 
     pub fn lhs_editor(&self) -> Option<&Entity<Editor>> {
@@ -705,6 +767,7 @@ impl SplittableEditor {
             searched_side: None,
             too_narrow_for_split: false,
             last_width: None,
+            scrollable_header: None,
             _subscriptions: subscriptions,
         }
     }
@@ -2345,6 +2408,101 @@ impl Render for SplittableEditor {
                 .absolute()
                 .size_full(),
             )
+    }
+}
+
+struct ScrollableHeaderEditor {
+    body: AnyElement,
+    editor: Entity<SplittableEditor>,
+    header: AnyElement,
+}
+
+impl Element for ScrollableHeaderEditor {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<ContentMask<Pixels>>;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        Some("scrollable-header-editor".into())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size = size(relative(1.).into(), relative(1.).into());
+        let body = self.body.request_layout(window, cx);
+        (window.request_layout(style, [body], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let rhs = self.editor.read(cx).rhs_editor().clone();
+        let style = rhs.read(cx).create_style(cx);
+        let renderer = EditorElement::new(&rhs, style.clone());
+        let line_height = style
+            .text
+            .line_height_in_pixels(renderer.rem_size(cx).unwrap_or_else(|| window.rem_size()));
+
+        let header_size = self.header.layout_as_root(
+            size(bounds.size.width.into(), AvailableSpace::MinContent),
+            window,
+            cx,
+        );
+        let header_rows = (header_size.height / line_height).ceil() as u32;
+        if header_rows != self.editor.read(cx).scrollable_header_rows() {
+            self.editor.update(cx, |editor, cx| {
+                editor.set_scrollable_header_rows(header_rows, window, cx);
+            });
+        }
+
+        self.body.prepaint(window, cx);
+
+        let scroll_rows = rhs.update(cx, |editor, cx| editor.scroll_position(cx).y);
+        let scroll_pixels = line_height * scroll_rows as f32;
+        if scroll_pixels >= header_size.height {
+            return None;
+        }
+
+        let mask = ContentMask { bounds };
+        window.with_content_mask(Some(mask.clone()), |window| {
+            self.header.prepaint_at(
+                bounds.origin - point(Pixels::ZERO, scroll_pixels),
+                window,
+                cx,
+            );
+        });
+        Some(mask)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        mask: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.body.paint(window, cx);
+        if let Some(mask) = mask.take() {
+            window.with_content_mask(Some(mask), |window| self.header.paint(window, cx));
+        }
     }
 }
 

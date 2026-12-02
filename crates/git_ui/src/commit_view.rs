@@ -18,8 +18,8 @@ use git::{
 use gpui::{
     AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
-    PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Task, WeakEntity,
-    Window, actions,
+    PromptLevel, Render, StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window,
+    actions,
 };
 use language::{
     Buffer, BufferId, Capability, DiskState, File, LanguageRegistry, LineEnding,
@@ -38,7 +38,7 @@ use std::{
     sync::Arc,
 };
 use theme::ActiveTheme;
-use ui::{ContextMenu, DiffStat, Disclosure, Divider, Tooltip, WithScrollbar, prelude::*};
+use ui::{ContextMenu, DiffStat, Disclosure, Divider, Tooltip, prelude::*};
 use util::{ResultExt, paths::PathStyle, rel_path::RelPath, truncate_and_trailoff};
 use workspace::item::TabTooltipContent;
 use workspace::{
@@ -81,7 +81,6 @@ pub struct CommitView {
     editor: Entity<SplittableEditor>,
     message: Entity<Markdown>,
     message_expanded: bool,
-    message_scroll_handle: ScrollHandle,
     stash: Option<usize>,
     multibuffer: Entity<MultiBuffer>,
     repository: Entity<Repository>,
@@ -459,7 +458,6 @@ impl CommitView {
             editor,
             message,
             message_expanded: commit_view_settings.expand_description,
-            message_scroll_handle: ScrollHandle::new(),
             multibuffer,
             stash,
             repository,
@@ -616,7 +614,7 @@ impl CommitView {
     /// at the start of its first excerpt, without adding a navigation history entry.
     ///
     /// The buffer must be the first file inserted into the view, with its header
-    /// within the initial header-height display rows. Call this before appending
+    /// immediately after the commit metadata. Call this before appending
     /// other files so the scroll anchor preserves its position as they are inserted.
     fn reveal_first_file(
         &mut self,
@@ -625,18 +623,15 @@ impl CommitView {
         cx: &mut Context<Self>,
     ) {
         self.editor.update(cx, |editor, cx| {
+            let metadata_rows = editor.scrollable_header_rows();
             editor.rhs_editor().update(cx, |editor, cx| {
                 let display_snapshot = editor.display_snapshot(cx);
                 let header_height = display_snapshot.buffer_header_height();
 
-                // Since we're guaranteed that the file we're
-                // dealing with is the first one for which excerpts
-                // are added, we can constrain our search range to
-                // simply
-                // `DisplayRow(0)..DisplayRow(header_height)`, as
-                // the block should always be found within that.
                 let header = display_snapshot
-                    .blocks_in_range(DisplayRow(0)..DisplayRow(header_height))
+                    .blocks_in_range(
+                        DisplayRow(metadata_rows)..DisplayRow(metadata_rows + header_height),
+                    )
                     .find_map(|(row, block)| match block {
                         Block::BufferHeader { excerpt, .. } if excerpt.buffer_id() == buffer_id => {
                             Some((row, excerpt.start_anchor))
@@ -1030,32 +1025,20 @@ impl CommitView {
         let has_more = message.contains('\n');
         let collapsed = has_more && !is_expanded;
         let collapsed_height = window.line_height();
-        let max_expanded_height = window.line_height() * 12.;
-
         Some(
             h_flex()
                 .w_full()
                 .pr_2p5()
                 .child(h_flex().flex_none().w(avatar_spacer))
                 .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .id("commit-message")
-                                .size_full()
-                                .text_sm()
-                                .when(collapsed, |this| this.h(collapsed_height).overflow_hidden())
-                                .when(!collapsed, |this| {
-                                    this.max_h(max_expanded_height)
-                                        .overflow_y_scroll()
-                                        .track_scroll(&self.message_scroll_handle)
-                                })
-                                .child(MarkdownElement::new(self.message.clone(), markdown_style)),
-                        )
-                        .vertical_scrollbar_for(&self.message_scroll_handle, window, cx),
+                    div().flex_1().min_w_0().child(
+                        div()
+                            .id("commit-message")
+                            .w_full()
+                            .text_sm()
+                            .when(collapsed, |this| this.h(collapsed_height).overflow_hidden())
+                            .child(MarkdownElement::new(self.message.clone(), markdown_style)),
+                    ),
                 ),
         )
     }
@@ -1523,7 +1506,6 @@ impl Item for CommitView {
                 editor,
                 message,
                 message_expanded: self.message_expanded,
-                message_scroll_handle: ScrollHandle::new(),
                 multibuffer: self.multibuffer.clone(),
                 commit: self.commit.clone(),
                 base: self.base,
@@ -1545,6 +1527,7 @@ impl Render for CommitView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_stash = self.stash.is_some();
         let editor_is_empty = self.editor.read(cx).rhs_editor().read(cx).is_empty(cx);
+        let header = self.render_header(window, cx).into_any_element();
 
         v_flex()
             .key_context(if is_stash { "StashDiff" } else { "CommitDiff" })
@@ -1555,9 +1538,31 @@ impl Render for CommitView {
             .on_action(cx.listener(Self::open_file_at_head_action))
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .child(self.render_header(window, cx))
-            .when(!editor_is_empty, |this| {
-                this.child(div().flex_grow(1.).child(self.editor.clone()))
+            .map(|this| {
+                if editor_is_empty {
+                    this.child(
+                        div()
+                            .id("commit-header")
+                            .max_h_full()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(header),
+                    )
+                } else {
+                    this.child(
+                        div().flex_grow(1.).min_h_0().child(
+                            SplittableEditor::with_scrollable_header(
+                                self.editor.clone(),
+                                div()
+                                    .id("commit-header")
+                                    .w_full()
+                                    .bg(cx.theme().colors().editor_background)
+                                    .block_mouse_except_scroll()
+                                    .child(header),
+                            ),
+                        ),
+                    )
+                }
             })
             .when(self.is_shallow_boundary, |this| {
                 this.child(self.render_shallow_boundary_notice(cx))
@@ -1698,7 +1703,10 @@ fn stash_matches_index(sha: &str, stash_index: usize, repo: &Repository) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{EmptyView, TestAppContext, UpdateGlobal, VisualTestContext};
+    use gpui::{
+        EmptyView, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase,
+        UpdateGlobal, VisualTestContext, point, size,
+    };
     use indoc::indoc;
     use language::{Language, LanguageConfig, LanguageMatcher, markdown_lang};
     use project::FakeFs;
@@ -1751,8 +1759,8 @@ mod tests {
             files: ["a.txt", "b.txt"]
                 .map(|path| CommitFile {
                     path: RepoPath::new(path).expect("valid repository path"),
-                    old_text: Some(format!("{path} old\n")),
-                    new_text: Some(format!("{path} new\n")),
+                    old_text: Some(format!("{path} old\n").repeat(64)),
+                    new_text: Some(format!("{path} new\n").repeat(64)),
                     is_binary: false,
                 })
                 .into(),
@@ -1808,6 +1816,128 @@ mod tests {
             assert!(!commit_view.message_expanded);
             assert_eq!(folded_files(commit_view, cx), 0);
         });
+    }
+
+    #[gpui::test]
+    async fn test_commit_view_scrolls_metadata_before_sticky_file_headers(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Unified);
+                });
+            });
+        });
+
+        let (commit_view, cx) = open_test_commit_view(None, cx).await;
+        cx.simulate_resize(size(px(1200.), px(600.)));
+        let splittable = commit_view.read_with(cx, |view, _| view.editor.clone());
+        let rhs = splittable.read_with(cx, |editor, _| editor.rhs_editor().clone());
+
+        for split in [false, true] {
+            if split {
+                splittable.update_in(cx, |editor, window, cx| editor.split(window, cx));
+            }
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(
+                splittable.read_with(cx, |editor, _| editor.is_split()),
+                split
+            );
+
+            let metadata_rows =
+                splittable.read_with(cx, |editor, _| editor.scrollable_header_rows());
+            let (file_headers, pointer) = rhs.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                let file_headers: Vec<_> = snapshot
+                    .blocks_in_range(DisplayRow(0)..snapshot.max_point().row())
+                    .filter_map(|(row, block)| match block {
+                        Block::BufferHeader { excerpt, .. } => Some((row, excerpt.buffer_id())),
+                        _ => None,
+                    })
+                    .collect();
+                let pointer = editor
+                    .last_bounds()
+                    .expect("editor should be laid out")
+                    .origin
+                    + point(px(40.), px(4.));
+                (file_headers, pointer)
+            });
+            let [(first_row, first_file), (second_row, second_file)] = file_headers.as_slice()
+            else {
+                panic!("expected both file headers");
+            };
+            assert_eq!(first_row.0, metadata_rows);
+            assert!(metadata_rows >= 2);
+            if let Some(lhs) = splittable.read_with(cx, |editor, _| editor.lhs_editor().cloned()) {
+                lhs.update(cx, |editor, cx| {
+                    let snapshot = editor.display_snapshot(cx);
+                    let first_header_row = snapshot
+                        .blocks_in_range(DisplayRow(0)..snapshot.max_point().row())
+                        .find_map(|(row, block)| block.is_buffer_header().then_some(row));
+                    assert_eq!(first_header_row, Some(*first_row));
+                });
+            }
+
+            let send_scroll = |lines, cx: &mut VisualTestContext| {
+                cx.simulate_event(ScrollEvent {
+                    position: pointer,
+                    delta: ScrollDelta::Lines(point(0., lines)),
+                    modifiers: Default::default(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                });
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            };
+
+            send_scroll(-1., cx);
+            rhs.update(cx, |editor, cx| {
+                let position = editor.scroll_position(cx).y;
+                assert!(position > 0. && position < first_row.as_f64());
+                assert!(
+                    editor
+                        .display_snapshot(cx)
+                        .sticky_header_excerpt(position)
+                        .is_none()
+                );
+            });
+
+            for (row, file) in [(first_row, first_file), (second_row, second_file)] {
+                rhs.update_in(cx, |editor, window, cx| {
+                    editor.set_scroll_position(point(0., row.as_f64() + 1.), window, cx);
+                });
+                rhs.update(cx, |editor, cx| {
+                    let position = editor.scroll_position(cx).y;
+                    assert_eq!(
+                        editor
+                            .display_snapshot(cx)
+                            .sticky_header_excerpt(position)
+                            .map(|header| header.excerpt.buffer_id()),
+                        Some(*file),
+                    );
+                });
+            }
+
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            send_scroll(second_row.0 as f32 + 20., cx);
+            assert_eq!(
+                rhs.update(cx, |editor, cx| editor.scroll_position(cx).y),
+                0.
+            );
+        }
+
+        let collapsed_rows = splittable.read_with(cx, |editor, _| editor.scrollable_header_rows());
+        commit_view.update(cx, |view, cx| {
+            view.message_expanded = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            splittable.read_with(cx, |editor, _| editor.scrollable_header_rows()) > collapsed_rows
+        );
+        assert_eq!(
+            rhs.update(cx, |editor, cx| editor.scroll_position(cx).y),
+            0.
+        );
     }
 
     #[gpui::test]

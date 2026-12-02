@@ -8,7 +8,7 @@ use crate::{
     display_map::{Companion, dimensions::RowDelta, wrap_map::WrapRow},
 };
 use collections::{Bound, HashMap, HashSet};
-use gpui::{AnyElement, App, EntityId, Pixels, Window};
+use gpui::{AnyElement, App, EntityId, Pixels, Styled, Window, div};
 use language::{LanguageAwareStyling, Patch, Point};
 use multi_buffer::{
     Anchor, ExcerptBoundaryInfo, MultiBuffer, MultiBufferOffset, MultiBufferPoint, MultiBufferRow,
@@ -161,6 +161,8 @@ pub type RenderBlock = Arc<dyn Send + Sync + Fn(&mut BlockContext) -> AnyElement
 /// Where to place a block.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BlockPlacement<T> {
+    /// Place the block before the first buffer header. Use with `Anchor::Min`.
+    AboveHeaders(T),
     /// Place the block above the given position.
     Above(T),
     /// Place the block below the given position.
@@ -174,7 +176,7 @@ pub enum BlockPlacement<T> {
 impl<T> BlockPlacement<T> {
     pub fn start(&self) -> &T {
         match self {
-            BlockPlacement::Above(position) => position,
+            BlockPlacement::AboveHeaders(position) | BlockPlacement::Above(position) => position,
             BlockPlacement::Below(position) => position,
             BlockPlacement::Near(position) => position,
             BlockPlacement::Replace(range) => range.start(),
@@ -183,7 +185,7 @@ impl<T> BlockPlacement<T> {
 
     fn end(&self) -> &T {
         match self {
-            BlockPlacement::Above(position) => position,
+            BlockPlacement::AboveHeaders(position) | BlockPlacement::Above(position) => position,
             BlockPlacement::Below(position) => position,
             BlockPlacement::Near(position) => position,
             BlockPlacement::Replace(range) => range.end(),
@@ -192,6 +194,7 @@ impl<T> BlockPlacement<T> {
 
     pub fn as_ref(&self) -> BlockPlacement<&T> {
         match self {
+            BlockPlacement::AboveHeaders(position) => BlockPlacement::AboveHeaders(position),
             BlockPlacement::Above(position) => BlockPlacement::Above(position),
             BlockPlacement::Below(position) => BlockPlacement::Below(position),
             BlockPlacement::Near(position) => BlockPlacement::Near(position),
@@ -201,6 +204,7 @@ impl<T> BlockPlacement<T> {
 
     pub fn map<R>(self, mut f: impl FnMut(T) -> R) -> BlockPlacement<R> {
         match self {
+            BlockPlacement::AboveHeaders(position) => BlockPlacement::AboveHeaders(f(position)),
             BlockPlacement::Above(position) => BlockPlacement::Above(f(position)),
             BlockPlacement::Below(position) => BlockPlacement::Below(f(position)),
             BlockPlacement::Near(position) => BlockPlacement::Near(f(position)),
@@ -213,10 +217,11 @@ impl<T> BlockPlacement<T> {
 
     fn tie_break(&self) -> u8 {
         match self {
-            BlockPlacement::Replace(_) => 0,
-            BlockPlacement::Above(_) => 1,
-            BlockPlacement::Near(_) => 2,
-            BlockPlacement::Below(_) => 3,
+            BlockPlacement::AboveHeaders(_) => 0,
+            BlockPlacement::Replace(_) => 1,
+            BlockPlacement::Above(_) => 2,
+            BlockPlacement::Near(_) => 3,
+            BlockPlacement::Below(_) => 4,
         }
     }
 }
@@ -234,6 +239,7 @@ impl BlockPlacement<Anchor> {
     fn to_wrap_row(&self, wrap_snapshot: &WrapSnapshot) -> Option<BlockPlacement<WrapRow>> {
         let buffer_snapshot = wrap_snapshot.buffer_snapshot();
         match self {
+            BlockPlacement::AboveHeaders(_) => Some(BlockPlacement::AboveHeaders(WrapRow(0))),
             BlockPlacement::Above(position) => {
                 let mut position = position.to_point(buffer_snapshot);
                 position.column = 0;
@@ -446,7 +452,10 @@ impl Block {
 
     fn place_above(&self) -> bool {
         match self {
-            Block::Custom(block) => matches!(block.placement, BlockPlacement::Above(_)),
+            Block::Custom(block) => matches!(
+                block.placement,
+                BlockPlacement::AboveHeaders(_) | BlockPlacement::Above(_)
+            ),
             Block::FoldedBuffer { .. } => false,
             Block::ExcerptBoundary { .. } => true,
             Block::BufferHeader { .. } => true,
@@ -1080,19 +1089,21 @@ impl BlockMap {
                     .iter()
                     .filter_map(|block| {
                         let placement = block.placement.to_wrap_row(wrap_snapshot)?;
-                        if !matches!(placement, BlockPlacement::Replace(_))
-                            && wrap_snapshot.intersects_fold(Point::new(
-                                block
-                                    .placement
-                                    .start()
-                                    .to_point(wrap_snapshot.buffer_snapshot())
-                                    .row,
-                                0,
-                            ))
-                        {
+                        if !matches!(
+                            placement,
+                            BlockPlacement::AboveHeaders(_) | BlockPlacement::Replace(_)
+                        ) && wrap_snapshot.intersects_fold(Point::new(
+                            block
+                                .placement
+                                .start()
+                                .to_point(wrap_snapshot.buffer_snapshot())
+                                .row,
+                            0,
+                        )) {
                             return None;
                         }
-                        if let BlockPlacement::Above(row) = placement
+                        if let BlockPlacement::AboveHeaders(row) | BlockPlacement::Above(row) =
+                            placement
                             && row < new_start
                         {
                             return None;
@@ -1151,7 +1162,7 @@ impl BlockMap {
                 let rows_before_block;
                 let input_rows = new_transforms.summary().input_rows;
                 match &block_placement {
-                    &BlockPlacement::Above(position) => {
+                    &BlockPlacement::AboveHeaders(position) | &BlockPlacement::Above(position) => {
                         let Some(delta) = position.checked_sub(input_rows) else {
                             continue;
                         };
@@ -1573,6 +1584,10 @@ impl BlockMap {
             placement_a
                 .start()
                 .cmp(placement_b.start())
+                .then_with(|| {
+                    matches!(placement_b, BlockPlacement::AboveHeaders(_))
+                        .cmp(&matches!(placement_a, BlockPlacement::AboveHeaders(_)))
+                })
                 .then_with(|| placement_b.end().cmp(placement_a.end()))
                 .then_with(|| placement_a.tie_break().cmp(&placement_b.tie_break()))
                 .then_with(|| {
@@ -1755,19 +1770,28 @@ pub(crate) fn balancing_block(
     my_display_map_id: EntityId,
     companion: &Companion,
 ) -> Option<BlockProperties<Anchor>> {
-    let my_anchor = my_block.placement.start();
-    let my_point = my_anchor.to_point(&my_snapshot);
-    let their_range = companion.convert_point_to_companion(
-        my_display_map_id,
-        my_snapshot,
-        their_snapshot,
-        my_point,
-    );
-    let their_anchor = their_snapshot.anchor_at(their_range.start, my_anchor.bias());
     let their_placement = match my_block.placement {
-        BlockPlacement::Above(_) => BlockPlacement::Above(their_anchor),
-        BlockPlacement::Below(_) => {
-            if their_range.is_empty() {
+        BlockPlacement::AboveHeaders(_) => {
+            return Some(BlockProperties {
+                placement: BlockPlacement::AboveHeaders(Anchor::Min),
+                style: BlockStyle::Sticky,
+                render: Arc::new(|cx| {
+                    div()
+                        .h(cx.height as f32 * cx.line_height)
+                        .into_any_element()
+                }),
+                ..my_block.clone()
+            });
+        }
+        BlockPlacement::Above(my_anchor) | BlockPlacement::Below(my_anchor) => {
+            let their_range = companion.convert_point_to_companion(
+                my_display_map_id,
+                my_snapshot,
+                their_snapshot,
+                my_anchor.to_point(my_snapshot),
+            );
+            let their_anchor = their_snapshot.anchor_at(their_range.start, my_anchor.bias());
+            if matches!(my_block.placement, BlockPlacement::Above(_)) || their_range.is_empty() {
                 BlockPlacement::Above(their_anchor)
             } else {
                 BlockPlacement::Below(their_anchor)
