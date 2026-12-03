@@ -191,9 +191,12 @@ class Main {
         write(target,"\n"+initial)
         client.note("textDocument/didSave",{"textDocument":{"uri":target.as_uri()}})
         eventually(probe, lambda result:expect(result,target,"run",3))
+        # No editor notification: the target has never been opened in this client.
+        write(target,"\n\n"+initial)
+        eventually(probe, lambda result:expect(result,target,"run",4))
         renamed=target.with_name("Renamed.java")
         target.rename(renamed)
-        eventually(probe,lambda result:expect(result,renamed,"run",3))
+        eventually(probe,lambda result:expect(result,renamed,"run",4))
         renamed.unlink()
         eventually(probe, lambda result: expect_null(result))
         write(target,initial)
@@ -216,16 +219,27 @@ class Main {
     files=list(cache.rglob("*.json"))
     assert len(files)==2,files
     assert "cache: miss" in (base/"cold.stderr").read_text()
-    for phase in ("warm","corrupt"):
-        if phase == "corrupt":
-            for file in files:
-                file.write_text("{garbage",encoding="utf-8")
-        client=Client(binary,[root,other],cache,base/f"{phase}.stderr")
-        try:
-            eventually(probe,lambda result:expect(result,target,"run",2))
-        finally:
-            client.close()
-        assert ("cache: hit" if phase=="warm" else "cache: miss") in (base/f"{phase}.stderr").read_text()
+    # The server is stopped while tracked files change and an unopened target moves.
+    git(root,"switch","-q","moved")
+    offline_target=target.with_name("Offline Move.java")
+    target.rename(offline_target)
+    client=Client(binary,[root,other],cache,base/"warm.stderr")
+    try:
+        eventually(probe,lambda result:expect(result,offline_target,"run",3))
+    finally:
+        client.close()
+    assert "cache: hit" in (base/"warm.stderr").read_text()
+    offline_target.unlink()
+    git(root,"checkout","-q","--detach",original)
+    write(target,initial)
+    for file in files:
+        file.write_text("{garbage",encoding="utf-8")
+    client=Client(binary,[root,other],cache,base/"corrupt.stderr")
+    try:
+        eventually(probe,lambda result:expect(result,target,"run",2))
+    finally:
+        client.close()
+    assert "cache: miss" in (base/"corrupt.stderr").read_text()
 
 
 def assert_true(value):
