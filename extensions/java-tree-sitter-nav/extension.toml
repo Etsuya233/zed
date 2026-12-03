@@ -1,0 +1,11 @@
+id = "java-tree-sitter-nav"
+name = "Java Tree-sitter Navigation"
+version = "0.1.0"
+schema_version = 1
+authors = ["Java navigation contributors"]
+description = "Source-only Java navigation with a native Tree-sitter index."
+repository = "https://github.com/Etsuya233/zed"
+
+[language_servers.java-tree-sitter-nav]
+name = "Java Tree-sitter Navigation"
+languages = ["Java"]

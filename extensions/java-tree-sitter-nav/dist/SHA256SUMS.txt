@@ -1,0 +1,2 @@
+d4ef935f94cae81593abb3dd5084f07931a8ed240922c666c146227c96e158ff  java-tree-sitter-nav-linux-x64.zip
+3091eac5e5fe1bc1e1acab4727d28f31471009aaf30edaf9bdc2b4e7d9798f26  java-tree-sitter-nav-windows-x64.zip

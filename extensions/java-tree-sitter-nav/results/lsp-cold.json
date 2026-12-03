@@ -1,0 +1,50 @@
+{
+  "roots": {
+    "spring": {
+      "first_correct_seconds": 0.007,
+      "repeat_correct_ms": [
+        0.509,
+        0.242,
+        0.17,
+        0.164,
+        3.769,
+        0.25,
+        0.214,
+        0.158,
+        0.141
+      ]
+    },
+    "hibernate": {
+      "first_correct_seconds": 3.767,
+      "repeat_correct_ms": [
+        0.231,
+        0.262,
+        0.209,
+        0.182,
+        0.227,
+        0.368,
+        0.257,
+        0.223,
+        0.228
+      ]
+    },
+    "commons": {
+      "first_correct_seconds": 0.415,
+      "repeat_correct_ms": [
+        0.414,
+        0.41,
+        0.376,
+        0.358,
+        0.363,
+        0.368,
+        0.342,
+        0.348,
+        0.37
+      ]
+    }
+  },
+  "all_roots_ready_seconds": 3.767,
+  "peak_rss_mib": 52.73,
+  "idle_rss_mib": 52.73,
+  "cumulative_cpu_seconds": 4.22
+}
